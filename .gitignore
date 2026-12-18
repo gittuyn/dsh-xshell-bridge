@@ -1,0 +1,17 @@
+# Local overrides & runtime artifacts
+policy-overrides.json
+*.log
+*.tmp
+
+# Build / package outputs
+dist/
+*.tgz
+*.zip
+bin/approval-dialog.exe
+
+# Dependencies & OS/editor clutter
+node_modules/
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/

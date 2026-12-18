@@ -1,0 +1,6 @@
+{
+  "meta": {
+    "title": "Xshell 堡垒机桥接",
+    "description": "面向 Windows Xshell 8（兼容各类堡垒机与直连 SSH）的安全桥接插件：内置工具注册、AI 自动安全审查、本地弹窗/钉钉双通道审批、实时会话监控与 Xshell 挂载指引。"
+  }
+}

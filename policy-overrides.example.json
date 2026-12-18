@@ -1,0 +1,5 @@
+{
+  "mode": "high-risk-only",
+  "extraAllowedCommands": [],
+  "forceApprovalCommands": []
+}

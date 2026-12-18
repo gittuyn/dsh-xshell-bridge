@@ -1,0 +1,6 @@
+# dsh-xshell-bridge — DSH bundle patch layer
+# Automatically mounts the unified Xshell 8 bridge plugin (native tools, AI review host, and control panel).
+- insert:
+    - id: xshell-bridge-plugin
+      name: dsh-xshell-bridge
+      config: {}

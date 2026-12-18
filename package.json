@@ -1,0 +1,77 @@
+{
+  "name": "dsh-xshell-bridge",
+  "version": "1.0.0",
+  "description": "Compliant Windows Xshell 8 SSH & bastion bridge for DeepSeek Harness (DSH) — native tools, AI safety review, Windows/DingTalk dual-channel approvals, and standalone MCP server.",
+  "license": "MIT",
+  "type": "module",
+  "main": "./plugin/index.js",
+  "icon": "./plugin/icon.svg",
+  "bin": {
+    "dsh-xshell": "./src/attach-cli.cjs"
+  },
+  "exports": {
+    ".": "./plugin/index.js",
+    "./client": "./plugin/client.js",
+    "./icon": "./plugin/icon.svg",
+    "./cordis.patch.yml": "./cordis.patch.yml",
+    "./locale/*.json": "./plugin/locale/*.json",
+    "./package.json": "./package.json"
+  },
+  "files": [
+    "plugin",
+    "src",
+    "bin",
+    "native",
+    "xshell",
+    "templates",
+    "cordis.patch.yml",
+    "policy-overrides.example.json",
+    "LICENSE",
+    "README.md",
+    "README.zh.md",
+    "SECURITY.md",
+    "CHANGELOG.md",
+    "DINGTALK_APPROVAL.md",
+    "DINGTALK_APPROVAL_AI_RUNBOOK.md"
+  ],
+  "keywords": [
+    "dsh",
+    "dsh-plugin",
+    "deepseek-harness",
+    "xshell",
+    "ssh",
+    "bastion",
+    "mcp",
+    "windows",
+    "dingtalk",
+    "security"
+  ],
+  "engines": {
+    "node": ">=20"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gittuyn/dsh-xshell-bridge.git"
+  },
+  "homepage": "https://github.com/gittuyn/dsh-xshell-bridge#readme",
+  "bugs": {
+    "url": "https://github.com/gittuyn/dsh-xshell-bridge/issues"
+  },
+  "scripts": {
+    "test": "node --test test/bridge.test.cjs test/plugin.test.mjs",
+    "check": "node --check plugin/index.js && node --check src/bridge-daemon.cjs && node --check src/mcp-server.cjs && node --check src/attach-cli.cjs",
+    "setup-antigravity": "node ./src/setup-antigravity.cjs",
+    "pack-plugin": "powershell -NoProfile -ExecutionPolicy Bypass -File ./bin/pack-plugin.ps1"
+  },
+  "publishConfig": {
+    "access": "public"
+  },
+  "dsh": {
+    "bundle": {
+      "patch": "./cordis.patch.yml"
+    },
+    "client": {
+      "platform": "web"
+    }
+  }
+}
