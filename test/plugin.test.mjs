@@ -15,6 +15,7 @@ const dingtalkMod = require('../src/dingtalk-approval.cjs');
 const aiReviewMod = require('../src/ai-review.cjs');
 const approvalMod = require('../src/approval.cjs');
 const runtimeMod = require('../src/runtime.cjs');
+const { createBridgeServer } = require('../src/bridge-daemon.cjs');
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BRIDGE_ROOT = path.resolve(__dirname, '..');
@@ -156,6 +157,8 @@ test('plugin host registers 5 native tools and webServer panel routes', async ()
     assert.equal(state.json.plugin.name, 'dsh-xshell-bridge');
     assert.ok(state.json.plugin.version);
     assert.ok(state.json.plugin.agentScriptPath.endsWith('dsh-xshell-agent.js'));
+    assert.ok(state.json.plugin.detachAllCommand.includes('detach --all'));
+    assert.ok(state.json.plugin.detachAllVbsPath.endsWith(path.join('bin', 'detach-all-hidden.vbs')));
     assert.ok(fs.existsSync(path.join(tmpDir, 'bridge-root.txt')));
 
     // POST ai-review (session mode)
@@ -619,6 +622,81 @@ test('syncRuntimeBridgeAssets writes bridge-root.txt and portable stable Xshell 
     const bundled = fs.readFileSync(path.join(BRIDGE_ROOT, 'xshell', 'dsh-xshell-agent.js'), 'utf8');
     assert.ok(bundled.includes('var BRIDGE_ROOT_HINT = "";'), 'Bundled agent must not hardcode a personal path');
   } finally {
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('plugin bridge action supports detach-session and detach-all against live bridge', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-xshell-plugin-detach-'));
+  const prevEnv = process.env.DSH_XSHELL_RUNTIME_DIR;
+  process.env.DSH_XSHELL_RUNTIME_DIR = tmpDir;
+
+  const bridge = createBridgeServer({ runtimeDir: tmpDir, port: 0, writeRuntimeFile: true });
+  const info = await bridge.start();
+  const routes = new Map();
+  const disposers = [];
+
+  const mockCtx = {
+    on() {},
+    inject(deps, cb) {
+      if (deps.includes('webServer')) {
+        cb({
+          webServer: {
+            register(entry) {
+              routes.set(entry.path, entry.handler);
+              return () => routes.delete(entry.path);
+            },
+          },
+          effect(fn) {
+            const d = fn();
+            if (typeof d === 'function') disposers.push(d);
+          },
+        });
+      }
+    },
+  };
+
+  try {
+    apply(mockCtx);
+    const actionHandler = routes.get(__internals.ROUTE_BRIDGE_ACTION);
+    assert.ok(typeof actionHandler === 'function');
+
+    const reg = async (sid, name) => {
+      await runtimeMod.requestBridge(info, 'POST', '/agent/register', {
+        sessionId: sid,
+        generation: `gen-${sid}`,
+        identity: { remoteAddress: '198.51.100.15', remotePort: '60022', sessionName: name, path: '', tabText: name },
+        logFilePath: null,
+        loggingActive: false,
+        screenText: `[root@${name} ~]#`,
+      });
+    };
+
+    await reg('xsh-p-1', 'node-1');
+    await reg('xsh-p-2', 'node-2');
+    await reg('xsh-p-3', 'node-3');
+
+    // Detach one session
+    const oneRes = makeMockRes();
+    await actionHandler(makeMockReq('POST', { action: 'detach-session', sessionId: 'xsh-p-1' }), oneRes);
+    const oneOut = oneRes.result();
+    assert.equal(oneOut.status, 200);
+    assert.equal(oneOut.json.ok, true);
+    assert.equal(oneOut.json.sessionId, 'xsh-p-1');
+
+    // Detach all remaining active sessions
+    const allRes = makeMockRes();
+    await actionHandler(makeMockReq('POST', { action: 'detach-all' }), allRes);
+    const allOut = allRes.result();
+    assert.equal(allOut.status, 200);
+    assert.equal(allOut.json.ok, true);
+    assert.equal(allOut.json.detachedCount, 2);
+    assert.deepEqual([...allOut.json.detachedSessionIds].sort(), ['xsh-p-2', 'xsh-p-3']);
+  } finally {
+    for (const d of disposers) d();
+    await bridge.stop();
+    if (prevEnv === undefined) delete process.env.DSH_XSHELL_RUNTIME_DIR;
+    else process.env.DSH_XSHELL_RUNTIME_DIR = prevEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
   }
 });

@@ -61,6 +61,8 @@ After enabling and reloading DSH:
 4. Open any Linux SSH session in Xshell 8 (via your bastion or directly), click **Mount to DSH**, and ask your DSH agent to inspect or manage the server!
 
 > Because the script is automatically synced to `%LOCALAPPDATA%\dsh-xshell-bridge\dsh-xshell-agent.js` together with `bridge-root.txt`, your Xshell toolbar button continues to work seamlessly across plugin upgrades.
+>
+> **Closing Xshell tabs / window**: While an Xshell 8 script is running, Xshell blocks closing the tab or main window. Click **Detach / Detach All** in the DSH plugin panel, run `dsh-xshell detach --all` (or bind `bin\detach-all-hidden.vbs` to an Xshell Quick Command "Launch Application" button via `wscript.exe`), disconnect SSH (`exit` / `Ctrl+D`), or use **Tools → Script → Cancel**.
 
 ### Option 2: Standalone MCP Server (Antigravity / Cursor / Claude Desktop)
 
@@ -131,8 +133,9 @@ dsh-xshell status
 :: Attach an interactive ANSI terminal view inside DSH Terminal Panel (Ctrl+] to detach view)
 dsh-xshell attach
 
-:: Detach an active Xshell tab cleanly
+:: Detach an active Xshell tab cleanly (or detach all tabs so Xshell can close immediately)
 dsh-xshell detach
+dsh-xshell detach --all
 
 :: Preview Windows TopMost approval dialog (executes nothing remotely)
 dsh-xshell test-popup

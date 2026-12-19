@@ -1161,6 +1161,22 @@ function createBridgeServer(options = {}) {
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/api/sessions/detach-all') {
+      const detachedSessionIds = [];
+      for (const s of sessions.values()) {
+        if (s.status !== 'CLOSED') {
+          closeSession(s, 'DETACHED_BY_USER');
+          detachedSessionIds.push(s.sessionId);
+        }
+      }
+      sendJson(res, 200, {
+        ok: true,
+        detachedCount: detachedSessionIds.length,
+        detachedSessionIds,
+      });
+      return;
+    }
+
     const sessionRoute = /^\/api\/sessions\/([^/]+)(?:\/(output|stream|exec|keys|detach))?$/.exec(pathname);
     if (sessionRoute) {
       const idParam = decodeURIComponent(sessionRoute[1]);

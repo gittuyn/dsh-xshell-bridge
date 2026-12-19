@@ -219,53 +219,77 @@ function detectDshDingTalkConfig(dshHomeOverride = '') {
   // Security boundary: read ONLY non-secret hints (clientId, userId) from dsh-dingtalk.
   // Never read .credentials.yaml or return any plaintext clientSecret over HTTP.
   const realHome = getRealUserHome();
-  const dshHome = dshHomeOverride || process.env.DSH_HOME || path.join(realHome, '.dsh');
+  const rawCandidates = dshHomeOverride
+    ? [dshHomeOverride]
+    : [
+        process.env.DSH_HOME || '',
+        path.join(realHome, '.dsh'),
+        path.join(os.homedir(), '.dsh'),
+      ];
+  const dshHomes = [];
+  const seen = new Set();
+  for (const item of rawCandidates) {
+    const trimmed = String(item || '').trim();
+    if (!trimmed) continue;
+    const normalized = path.resolve(trimmed);
+    const key = process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+    if (seen.has(key)) continue;
+    seen.add(key);
+    dshHomes.push(normalized);
+  }
+
   let clientId = '';
   let userId = '';
   let source = '';
+  const searchedPaths = [];
 
-  const base = path.join(dshHome, 'integrations', 'dsh-dingtalk');
-  try {
+  for (const dshHome of dshHomes) {
+    const base = path.join(dshHome, 'integrations', 'dsh-dingtalk');
     const cfgPath = path.join(base, 'config.json');
-    if (fs.existsSync(cfgPath)) {
-      const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
-      const bot = Array.isArray(cfg?.bots) ? cfg.bots[0] : null;
-      if (bot?.clientId) {
-        clientId = String(bot.clientId).trim();
-        source = 'dsh-dingtalk';
-      }
-      if (Array.isArray(bot?.approvedSenders) && bot.approvedSenders.length > 0) {
-        const firstSender = bot.approvedSenders[0];
-        if (typeof firstSender === 'string' && firstSender.trim()) {
-          userId = firstSender.trim();
-        } else if (firstSender && typeof firstSender === 'object') {
-          userId = String(firstSender.userId || firstSender.staffId || firstSender.id || '').trim();
-        }
-      }
-    }
-  } catch {
-    // ignore
-  }
-  if (!userId) {
+    searchedPaths.push(cfgPath);
+
     try {
-      const botsDir = path.join(base, 'bots');
-      if (fs.existsSync(botsDir)) {
-        for (const b of fs.readdirSync(botsDir)) {
-          const stPath = path.join(botsDir, b, 'state.json');
-          if (!fs.existsSync(stPath)) continue;
-          const st = JSON.parse(fs.readFileSync(stPath, 'utf8'));
-          for (const k of Object.keys(st?.sessions || {})) {
-            if (k.startsWith('p2p:')) {
-              userId = k.slice(4);
-              break;
-            }
+      if (fs.existsSync(cfgPath)) {
+        const cfg = JSON.parse(fs.readFileSync(cfgPath, 'utf8'));
+        const bot = Array.isArray(cfg?.bots) ? cfg.bots[0] : null;
+        if (!clientId && bot?.clientId) {
+          clientId = String(bot.clientId).trim();
+          source = 'dsh-dingtalk';
+        }
+        if (!userId && Array.isArray(bot?.approvedSenders) && bot.approvedSenders.length > 0) {
+          const firstSender = bot.approvedSenders[0];
+          if (typeof firstSender === 'string' && firstSender.trim()) {
+            userId = firstSender.trim();
+          } else if (firstSender && typeof firstSender === 'object') {
+            userId = String(firstSender.userId || firstSender.staffId || firstSender.id || '').trim();
           }
-          if (userId) break;
         }
       }
     } catch {
       // ignore
     }
+    if (!userId) {
+      try {
+        const botsDir = path.join(base, 'bots');
+        if (fs.existsSync(botsDir)) {
+          for (const b of fs.readdirSync(botsDir)) {
+            const stPath = path.join(botsDir, b, 'state.json');
+            if (!fs.existsSync(stPath)) continue;
+            const st = JSON.parse(fs.readFileSync(stPath, 'utf8'));
+            for (const k of Object.keys(st?.sessions || {})) {
+              if (k.startsWith('p2p:')) {
+                userId = k.slice(4);
+                break;
+              }
+            }
+            if (userId) break;
+          }
+        }
+      } catch {
+        // ignore
+      }
+    }
+    if (clientId && userId) break;
   }
 
   return {
@@ -273,6 +297,7 @@ function detectDshDingTalkConfig(dshHomeOverride = '') {
     clientId,
     userId,
     source: source || (userId ? 'dsh-dingtalk' : ''),
+    searchedPaths,
   };
 }
 
@@ -826,6 +851,7 @@ export function apply(ctx) {
           ? stableAgentScriptPath
           : bundledAgentScriptPath;
         const attachCmdPath = path.join(BRIDGE_ROOT, 'bin', 'dsh-xshell.cmd');
+        const detachAllVbsPath = path.join(BRIDGE_ROOT, 'bin', 'detach-all-hidden.vbs');
         const bridgeInfo = platformSupported ? await runtimeMod.isBridgeAlive(runtimeDir) : null;
         let bridgeHealth = null;
         let sessions = [];
@@ -863,6 +889,8 @@ export function apply(ctx) {
             agentScriptPath,
             bundledAgentScriptPath,
             attachCommand: `"${attachCmdPath}" attach`,
+            detachAllCommand: `"${attachCmdPath}" detach --all`,
+            detachAllVbsPath,
             nodeVersion: process.version,
           },
           bridge: {
@@ -1009,6 +1037,80 @@ export function apply(ctx) {
           if (action === 'sync-agent-hint') {
             const result = syncAgentHint(runtimeDir);
             sendJson(res, result.ok ? 200 : 500, { action, ...result });
+            return;
+          }
+          if (action === 'detach-session') {
+            const sessionId = String(body.sessionId || '').trim();
+            if (!sessionId) {
+              sendJson(res, 400, { ok: false, action, error: 'MISSING_SESSION_ID' });
+              return;
+            }
+            const info = await runtimeMod.isBridgeAlive(runtimeDir);
+            if (!info) {
+              sendJson(res, 400, { ok: false, action, error: 'BRIDGE_NOT_RUNNING' });
+              return;
+            }
+            const dRes = await runtimeMod.requestBridge(
+              info,
+              'POST',
+              `/api/sessions/${encodeURIComponent(sessionId)}/detach`,
+              {},
+              5000
+            );
+            sendJson(res, dRes.status === 200 && dRes.data?.ok ? 200 : 400, {
+              ok: dRes.status === 200 && dRes.data?.ok === true,
+              action,
+              sessionId: dRes.data?.sessionId || sessionId,
+              error: dRes.data?.message || dRes.data?.errorCode || (dRes.status === 200 ? undefined : `HTTP_${dRes.status}`),
+            });
+            return;
+          }
+          if (action === 'detach-all') {
+            const info = await runtimeMod.isBridgeAlive(runtimeDir);
+            if (!info) {
+              sendJson(res, 200, { ok: true, action, detachedCount: 0, detachedSessionIds: [] });
+              return;
+            }
+            const dRes = await runtimeMod.requestBridge(info, 'POST', '/api/sessions/detach-all', {}, 5000);
+            if (dRes.status === 200 && dRes.data?.ok) {
+              sendJson(res, 200, {
+                ok: true,
+                action,
+                detachedCount: Number(dRes.data.detachedCount || 0),
+                detachedSessionIds: Array.isArray(dRes.data.detachedSessionIds) ? dRes.data.detachedSessionIds : [],
+              });
+              return;
+            }
+            // Fallback for older running bridge daemon without /api/sessions/detach-all
+            if (dRes.status === 404) {
+              const listRes = await runtimeMod.requestBridge(info, 'GET', '/api/sessions', null, 5000);
+              const active = (listRes.data?.sessions || []).filter((s) => s.status === 'ACTIVE');
+              const detachedSessionIds = [];
+              for (const s of active) {
+                const oneRes = await runtimeMod.requestBridge(
+                  info,
+                  'POST',
+                  `/api/sessions/${encodeURIComponent(s.sessionId)}/detach`,
+                  {},
+                  5000
+                );
+                if (oneRes.status === 200 && oneRes.data?.ok) {
+                  detachedSessionIds.push(s.sessionId);
+                }
+              }
+              sendJson(res, 200, {
+                ok: true,
+                action,
+                detachedCount: detachedSessionIds.length,
+                detachedSessionIds,
+              });
+              return;
+            }
+            sendJson(res, 500, {
+              ok: false,
+              action,
+              error: dRes.data?.message || dRes.data?.errorCode || `HTTP_${dRes.status}`,
+            });
             return;
           }
 

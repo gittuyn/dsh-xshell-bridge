@@ -117,6 +117,9 @@ window.__ModuleLoader__.load({
       ".dxb-btn:hover:not([disabled]){background:var(--dsw-alias-interactive-bg-hover,rgba(127,127,127,.14))}",
       ".dxb-btn--primary{background:#2563eb;color:#ffffff;border-color:#2563eb}",
       ".dxb-btn--primary:hover:not([disabled]){background:#1d4ed8;border-color:#1d4ed8;color:#ffffff}",
+      ".dxb-btn--danger{color:var(--dsw-alias-state-error-primary,#dc2626);border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 40%,transparent)}",
+      ".dxb-btn--danger:hover:not([disabled]){background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 12%,transparent)}",
+      ".dxb-btn--sm{height:26px;padding:0 10px;font-size:12px}",
       ".dxb-btn[disabled]{opacity:.55;cursor:not-allowed}",
       ".dxb-link-btn{background:none;border:none;padding:0;font:inherit;font-size:12px;color:#2563eb;cursor:pointer;text-decoration:underline}",
       ".dxb-link-btn:hover{opacity:.85}",
@@ -141,8 +144,10 @@ window.__ModuleLoader__.load({
       "border-color:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 30%,transparent)}",
       ".dxb-steps{margin:0;padding-left:18px;display:flex;flex-direction:column;gap:6px;font-size:13px}",
       ".dxb-sessions{display:flex;flex-direction:column;gap:6px}",
-      ".dxb-session-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:6px 10px;border-radius:8px;",
+      ".dxb-session-item{display:flex;align-items:center;justify-content:space-between;gap:10px;padding:7px 10px;border-radius:8px;flex-wrap:wrap;",
       "background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-base));border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.2))}",
+      ".dxb-session-label{flex:1;min-width:180px;overflow-wrap:anywhere}",
+      ".dxb-session-right{display:inline-flex;align-items:center;gap:8px;flex-wrap:wrap}",
       ".dxb-test-row{display:flex;gap:8px;align-items:center;flex-wrap:wrap}",
       ".dxb-test-row .dxb-input{flex:1;min-width:220px}",
       ".dxb-pre{margin:0;padding:8px 10px;border-radius:8px;overflow:auto;max-height:180px;font-size:12px;",
@@ -784,9 +789,12 @@ window.__ModuleLoader__.load({
                 text: "已从本机 DSH（" + (d.source || "dsh-dingtalk") + "）读取非敏感提示：" + parts.join(" · ") + "。补填 AppSecret 后点击「保存并热加载」。",
               });
             } else {
+              var searched = (d && Array.isArray(d.searchedPaths) && d.searchedPaths.length > 0)
+                ? "（已检查：" + d.searchedPaths.join(" / ") + "）"
+                : "";
               setNotice({
                 tone: "warn",
-                text: "未在本机 DSH 中探测到已绑定的钉钉机器人配置，请手动填写 AppKey / AppSecret，并使用下方「发消息自动绑定 userId」。",
+                text: "未在本机 DSH 中探测到已绑定的钉钉机器人配置" + searched + "，请手动填写 AppKey / AppSecret，并使用下方「发消息自动绑定 userId」。",
               });
             }
           })
@@ -1028,6 +1036,71 @@ window.__ModuleLoader__.load({
           });
       }
 
+      function detachSession(sessionId, sessionLabel) {
+        var busyKey = "detach:" + sessionId;
+        setBusy(busyKey);
+        setNotice(null);
+        apiFetch(BRIDGE_ACTION_PATH, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "detach-session", sessionId: sessionId }),
+        })
+          .then(function (res) {
+            if (res && res.ok) {
+              setNotice({
+                tone: "ok",
+                text: "已解除挂载：" + (sessionLabel || sessionId) + "（脚本将在约 45ms 内退出，对应 Xshell 标签页现可正常关闭）。",
+              });
+              loadState(true);
+            } else {
+              setNotice({
+                tone: "err",
+                text: "解除挂载失败：" + (res && res.error ? res.error : "未知错误"),
+              });
+            }
+          })
+          .catch(function (err) {
+            setNotice({ tone: "err", text: "解除挂载异常：" + String(err) });
+          })
+          .finally(function () {
+            setBusy("");
+          });
+      }
+
+      function detachAllSessions() {
+        setBusy("detach-all");
+        setNotice(null);
+        apiFetch(BRIDGE_ACTION_PATH, {
+          method: "POST",
+          headers: { "content-type": "application/json" },
+          body: JSON.stringify({ action: "detach-all" }),
+        })
+          .then(function (res) {
+            if (res && res.ok) {
+              var count = Number(res.detachedCount || 0);
+              setNotice({
+                tone: "ok",
+                text:
+                  count > 0
+                    ? "已解除全部 " + String(count) + " 个活跃会话挂载（脚本将在约 45ms 内退出，现在可在 Xshell 中正常关闭标签页或退出窗口）。"
+                    : "当前没有需要解除挂载的活跃会话。",
+              });
+              loadState(true);
+            } else {
+              setNotice({
+                tone: "err",
+                text: "全部解除挂载失败：" + (res && res.error ? res.error : "未知错误"),
+              });
+            }
+          })
+          .catch(function (err) {
+            setNotice({ tone: "err", text: "全部解除挂载异常：" + String(err) });
+          })
+          .finally(function () {
+            setBusy("");
+          });
+      }
+
       var plugin = (state && state.plugin) || {};
       var bridge = (state && state.bridge) || {};
       var reviewHost = (state && state.reviewHost) || {};
@@ -1161,8 +1234,24 @@ window.__ModuleLoader__.load({
               h("span", null, "已挂载 Xshell 8 会话"),
               h(
                 "span",
-                { className: "dxb-badge " + ((bridge.activeSessions || 0) > 0 ? "dxb-badge--ok" : "dxb-badge--off") },
-                String(bridge.activeSessions || 0) + " 个活跃 / 共 " + String(sessions.length) + " 个"
+                { className: "dxb-session-right" },
+                h(
+                  "span",
+                  { className: "dxb-badge " + ((bridge.activeSessions || 0) > 0 ? "dxb-badge--ok" : "dxb-badge--off") },
+                  String(bridge.activeSessions || 0) + " 个活跃 / 共 " + String(sessions.length) + " 个"
+                ),
+                (bridge.activeSessions || 0) > 0
+                  ? h(
+                      "button",
+                      {
+                        type: "button",
+                        className: "dxb-btn dxb-btn--sm dxb-btn--danger",
+                        disabled: Boolean(busy),
+                        onClick: detachAllSessions,
+                      },
+                      busy === "detach-all" ? "解除中..." : "全部解除挂载"
+                    )
+                  : null
               )
             ),
             sessions.length > 0
@@ -1170,14 +1259,32 @@ window.__ModuleLoader__.load({
                   "div",
                   { className: "dxb-sessions" },
                   sessions.map(function (s) {
+                    var isActive = s.status === "ACTIVE";
+                    var busyKey = "detach:" + s.sessionId;
                     return h(
                       "div",
                       { key: s.sessionId, className: "dxb-session-item" },
-                      h("span", { className: "dxb-mono" }, (s.label || s.sessionId) + " (" + s.sessionId + ")"),
+                      h("span", { className: "dxb-mono dxb-session-label" }, (s.label || s.sessionId) + " (" + s.sessionId + ")"),
                       h(
                         "span",
-                        { className: "dxb-badge " + (s.status === "ACTIVE" ? "dxb-badge--ok" : "dxb-badge--off") },
-                        s.status || "UNKNOWN"
+                        { className: "dxb-session-right" },
+                        h(
+                          "span",
+                          { className: "dxb-badge " + (isActive ? "dxb-badge--ok" : "dxb-badge--off") },
+                          s.status || "UNKNOWN"
+                        ),
+                        isActive
+                          ? h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "dxb-btn dxb-btn--sm dxb-btn--danger",
+                                disabled: Boolean(busy),
+                                onClick: function () { detachSession(s.sessionId, s.label || s.sessionId); },
+                              },
+                              busy === busyKey ? "解除中..." : "解除挂载"
+                            )
+                          : null
                       )
                     );
                   })
@@ -1186,7 +1293,12 @@ window.__ModuleLoader__.load({
                   "p",
                   { className: "dxb-desc" },
                   "当前暂无已挂载的 Xshell 8 会话。可切换到「Xshell 挂载指引」标签页复制脚本路径并绑定一键按钮。"
-                )
+                ),
+            h(
+              "p",
+              { className: "dxb-desc" },
+              "提示：Xshell 8 运行挂载脚本期间会锁定对应标签页与主窗口关闭。关闭前请点上方「解除挂载 / 全部解除挂载」，或在 Xshell 中断开 SSH（输入 exit / Ctrl+D），或点击菜单「工具 → 脚本 → 取消」。"
+            )
           )
         );
       }
@@ -1955,6 +2067,70 @@ window.__ModuleLoader__.load({
             h("li", null, "在快速命令栏空白处右键 → 点击「添加」→ 操作类型选择「运行脚本」。"),
             h("li", null, "将上方复制的 dsh-xshell-agent.js 完整路径粘贴到脚本路径框，名称填「挂载到DSH」并保存。"),
             h("li", null, "通过堡垒机（如明御、JumpServer、齐治等）或直连 SSH 打开目标 Linux 服务器会话后，点击「挂载到DSH」按钮；Bridge 未启动时会自动静默拉起，支持同时挂载多个标签页。")
+          ),
+          h(
+            "div",
+            { className: "dxb-subbox" },
+            h("div", { className: "dxb-step-label" }, "如何正常关闭标签页与退出 Xshell（重要）"),
+            h(
+              "p",
+              { className: "dxb-desc" },
+              "Xshell 8 在任意标签页运行内置脚本期间，会拦截直接点击标签页或窗口右上角 × 的关闭操作。关闭前任选其一即可在 45ms 内安全释放："
+            ),
+            h(
+              "ol",
+              { className: "dxb-steps" },
+              h("li", null, "在本面板「概览与会话」的会话列表点击「解除挂载」或「全部解除挂载」（不断开 SSH 连接）。"),
+              h("li", null, "在 Xshell 标签页直接断开 SSH（输入 exit / 按 Ctrl+D / 点工具栏「断开」），脚本检测到断连会自动退出；或在菜单点「工具(T) → 脚本(S) → 取消(C)」。"),
+              h("li", null, "可选：在 Xshell 快速命令栏再添加一个「解除全部挂载」按钮（操作类型选「启动应用程序」，程序填 wscript.exe，参数填下方静默脚本路径），即使标签页正在跑脚本也能一键全部停止。")
+            ),
+            h(
+              "div",
+              { className: "dxb-field" },
+              h("label", null, "静默一键解除全部挂载脚本（供 Xshell 快速命令栏「启动应用程序」参数使用）"),
+              h(
+                "div",
+                { className: "dxb-codebox" },
+                h("code", null, "\"" + (plugin.detachAllVbsPath || "<插件安装目录>\\bin\\detach-all-hidden.vbs") + "\""),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dxb-btn",
+                    onClick: function () {
+                      var vbsArg = "\"" + (plugin.detachAllVbsPath || "") + "\"";
+                      copyText(vbsArg, function (ok) {
+                        if (ok) flashCopied("detach-vbs");
+                      });
+                    },
+                  },
+                  copied === "detach-vbs" ? "已复制" : "复制参数"
+                )
+              )
+            ),
+            h(
+              "div",
+              { className: "dxb-field" },
+              h("label", null, "命令行一键解除全部挂载"),
+              h(
+                "div",
+                { className: "dxb-codebox" },
+                h("code", null, plugin.detachAllCommand || "\"<插件安装目录>\\bin\\dsh-xshell.cmd\" detach --all"),
+                h(
+                  "button",
+                  {
+                    type: "button",
+                    className: "dxb-btn",
+                    onClick: function () {
+                      copyText(plugin.detachAllCommand || "", function (ok) {
+                        if (ok) flashCopied("detach-cmd");
+                      });
+                    },
+                  },
+                  copied === "detach-cmd" ? "已复制" : "复制命令"
+                )
+              )
+            )
           ),
           h(
             "div",

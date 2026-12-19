@@ -61,6 +61,8 @@
 4. 通过堡垒机或直连 SSH 打开目标 Linux 会话后，点击 **`挂载到DSH`** 按钮，即可在 DSH 对话中让 AI 排查或安全操作远端主机。
 
 > 插件每次启动都会自动同步 `%LOCALAPPDATA%\dsh-xshell-bridge\dsh-xshell-agent.js` 与 `bridge-root.txt`，后续在 `dsh-market` 一键升级插件后，Xshell 按钮无需重新绑定。
+>
+> **如何正常关闭标签页与退出 Xshell**：Xshell 8 运行内置脚本期间会拦截关闭标签页或主窗口。关闭前在 DSH 插件面板点击 **「解除挂载 / 全部解除挂载」**、运行 `dsh-xshell detach --all`（或在 Xshell 快速命令栏以「启动应用程序」绑定 `wscript.exe` + `bin\detach-all-hidden.vbs`）、断开 SSH（`exit` / `Ctrl+D`），或点击菜单 **工具 → 脚本 → 取消** 即可在 45ms 内安全释放。
 
 ### 方式二：作为独立 MCP Server 接入 Antigravity / Cursor / Claude Desktop
 
@@ -132,8 +134,9 @@ dsh-xshell status
 :: 在 DSH 终端面板中嵌入查看与手动接管（Ctrl+] 退出视图）
 dsh-xshell attach
 
-:: 主动解除当前 Xshell 标签页挂载
+:: 主动解除当前 Xshell 标签页挂载（或一键解除全部挂载以便关闭 Xshell）
 dsh-xshell detach
+dsh-xshell detach --all
 
 :: 预览 Windows 审批弹窗（不执行任何远端命令）
 dsh-xshell test-popup

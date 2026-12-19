@@ -36,6 +36,7 @@ $IncludeItems = @(
   "CHANGELOG.md",
   "DINGTALK_APPROVAL.md",
   "DINGTALK_APPROVAL_AI_RUNBOOK.md",
+  "assets",
   "plugin",
   "src",
   "bin",

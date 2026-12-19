@@ -272,14 +272,63 @@ async function cmdExec(sessionId, commandParts, extraFlags = []) {
   if (res.status !== 200 || !res.data?.ok) process.exitCode = 1;
 }
 
-async function cmdDetach(sessionId) {
+async function cmdDetachAll(info) {
+  const res = await requestBridge(info, 'POST', '/api/sessions/detach-all', {}, 5000);
+  if (res.status === 200 && res.data?.ok) {
+    const ids = Array.isArray(res.data.detachedSessionIds) ? res.data.detachedSessionIds : [];
+    if (ids.length === 0) {
+      console.log('No active sessions to detach.');
+    } else {
+      console.log(`Detached ${ids.length} session(s): ${ids.join(', ')}`);
+    }
+    return;
+  }
+
+  // Fallback for older running bridge daemon without /api/sessions/detach-all
+  if (res.status === 404) {
+    const listRes = await requestBridge(info, 'GET', '/api/sessions', null, 5000);
+    const active = (listRes.data?.sessions || []).filter((s) => s.status === 'ACTIVE');
+    const detachedIds = [];
+    for (const s of active) {
+      const dRes = await requestBridge(
+        info,
+        'POST',
+        `/api/sessions/${encodeURIComponent(s.sessionId)}/detach`,
+        {},
+        5000
+      );
+      if (dRes.status === 200 && dRes.data?.ok) {
+        detachedIds.push(s.sessionId);
+      }
+    }
+    if (detachedIds.length === 0) {
+      console.log('No active sessions to detach.');
+    } else {
+      console.log(`Detached ${detachedIds.length} session(s): ${detachedIds.join(', ')}`);
+    }
+    return;
+  }
+
+  console.error(`Detach all failed: ${res.data?.message || res.status}`);
+  process.exitCode = 1;
+}
+
+async function cmdDetach(sessionId, flags = []) {
   const info = await ensureBridgeRunning();
+  const wantAll =
+    flags.includes('--all') ||
+    flags.includes('-a') ||
+    String(sessionId || '').toLowerCase() === 'all' ||
+    String(sessionId || '') === '-a';
+  if (wantAll) {
+    return cmdDetachAll(info);
+  }
   const sid = encodeURIComponent(sessionId || 'active');
   const res = await requestBridge(info, 'POST', `/api/sessions/${sid}/detach`, {}, 5000);
   if (res.status === 200 && res.data?.ok) {
     console.log(`Detached session: ${res.data.sessionId}`);
   } else if (res.data?.errorCode === 'AMBIGUOUS_SESSION' && Array.isArray(res.data.activeSessions)) {
-    console.error('当前有多个在线会话，请明确指定要解绑的 sessionId：');
+    console.error('当前有多个在线会话，请明确指定要解绑的 sessionId（或使用 detach --all 解除全部）：');
     for (const s of res.data.activeSessions) {
       console.error(`  - ${s.sessionId} | ${s.label}`);
     }
@@ -647,7 +696,8 @@ async function main() {
   if (cmd === 'status') return cmdStatus();
   if (cmd === 'list') return cmdListJson();
   if (cmd === 'read') return cmdReadOutput(positional[0], positional[1]);
-  if (cmd === 'detach') return cmdDetach(positional[0]);
+  if (cmd === 'detach') return cmdDetach(positional[0], flags);
+  if (cmd === 'detach-all') return cmdDetach('all', flags);
   if (cmd === 'test-popup') return cmdTestPopup();
   if (cmd === 'dingtalk-init') return cmdDingTalkInit(flags);
   if (cmd === 'dingtalk-reload') return cmdDingTalkReload();
@@ -658,7 +708,7 @@ async function main() {
   if (cmd === 'attach') return cmdAttach(positional[0], flags);
 
   console.log(
-    'Usage: dsh-xshell <attach [sessionId] [--no-theme] | status | list | read [sessionId] [lines] | exec <sessionId|active> <cmd> | start-bridge | detach [sessionId] | mcp | test-popup | dingtalk-init | dingtalk-reload | test-dingtalk | ai-review-init | ai-review-reload | test-ai-review [cmd]>'
+    'Usage: dsh-xshell <attach [sessionId] [--no-theme] | status | list | read [sessionId] [lines] | exec <sessionId|active> <cmd> | start-bridge | detach [sessionId|--all] | detach-all | mcp | test-popup | dingtalk-init | dingtalk-reload | test-dingtalk | ai-review-init | ai-review-reload | test-ai-review [cmd]>'
   );
   process.exitCode = 1;
 }

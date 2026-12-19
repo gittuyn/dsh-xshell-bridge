@@ -2,6 +2,17 @@
 
 All notable changes to `dsh-xshell-bridge` will be documented in this file.
 
+## [1.1.0] - 2026-12-19
+
+### Added
+- **One-click session detach & detach-all** to cleanly release Xshell 8 tabs and exit Xshell 8 while mount scripts are running:
+  - `POST /api/sessions/detach-all` in `src/bridge-daemon.cjs`
+  - `dsh-xshell detach --all` / `dsh-xshell detach-all` in `src/attach-cli.cjs`
+  - Silent helper `bin/detach-all-hidden.vbs` bindable to an Xshell 8 Quick Command ("Launch Application") button
+  - Per-session **Detach** and **Detach All** buttons + close-tab guide in the DSH plugin panel (`plugin/index.js`, `plugin/client.js`)
+- Improved multi-path `DSH_HOME` candidate probing (non-secret hints only) with diagnostic `searchedPaths` in DingTalk auto-detection.
+- Added 180×180 PNG storefront icon (`assets/icon-180.png`) for `dsh-market` / `awesome-dsh-plugin`.
+
 ## [1.0.0] - 2026-12-18
 
 ### Added

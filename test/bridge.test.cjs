@@ -1437,3 +1437,64 @@ test('approval timeout awaits DingTalk card status update and retries transient 
     dt.stop();
   }
 });
+
+test('POST /api/sessions/detach-all detaches all active sessions and sends STOP on next poll', async () => {
+  const runtimeDir = makeTempRuntimeDir();
+  const bridge = createBridgeServer({ runtimeDir, port: 0, writeRuntimeFile: false });
+  const info = await bridge.start();
+
+  try {
+    const id1 = { remoteAddress: '198.51.100.15', remotePort: '60022', sessionName: 'master-1', path: '', tabText: 'master-1' };
+    const id2 = { remoteAddress: '198.51.100.15', remotePort: '60022', sessionName: 'master-2', path: '', tabText: 'master-2' };
+
+    await requestBridge(info, 'POST', '/agent/register', {
+      sessionId: 'xsh-batch-1',
+      generation: 'gen-b1',
+      identity: id1,
+      logFilePath: null,
+      loggingActive: false,
+      screenText: '[root@master-1 ~]#',
+    });
+    await requestBridge(info, 'POST', '/agent/register', {
+      sessionId: 'xsh-batch-2',
+      generation: 'gen-b2',
+      identity: id2,
+      logFilePath: null,
+      loggingActive: false,
+      screenText: '[root@master-2 ~]#',
+    });
+
+    const detachRes = await requestBridge(info, 'POST', '/api/sessions/detach-all', {});
+    assert.equal(detachRes.status, 200);
+    assert.equal(detachRes.data.ok, true);
+    assert.equal(detachRes.data.detachedCount, 2);
+    assert.deepEqual([...detachRes.data.detachedSessionIds].sort(), ['xsh-batch-1', 'xsh-batch-2']);
+
+    // Both agents should immediately receive STOP|DETACHED_BY_USER on next poll
+    const poll1 = await requestBridge(info, 'POST', '/agent/poll', {
+      sessionId: 'xsh-batch-1',
+      generation: 'gen-b1',
+      connected: true,
+      identity: id1,
+      loggingActive: false,
+    });
+    const poll2 = await requestBridge(info, 'POST', '/agent/poll', {
+      sessionId: 'xsh-batch-2',
+      generation: 'gen-b2',
+      connected: true,
+      identity: id2,
+      loggingActive: false,
+    });
+    assert.equal(poll1.data.action, 'stop');
+    assert.equal(poll1.data.reason, 'DETACHED_BY_USER');
+    assert.equal(poll2.data.action, 'stop');
+    assert.equal(poll2.data.reason, 'DETACHED_BY_USER');
+
+    // Second detach-all is a clean no-op
+    const detachAgain = await requestBridge(info, 'POST', '/api/sessions/detach-all', {});
+    assert.equal(detachAgain.status, 200);
+    assert.equal(detachAgain.data.detachedCount, 0);
+  } finally {
+    await bridge.stop();
+  }
+});
