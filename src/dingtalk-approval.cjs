@@ -3,6 +3,7 @@
 const fs = require('node:fs');
 const path = require('node:path');
 const { getRuntimeDir } = require('./runtime.cjs');
+const { stripAnsi } = require('./ansi.cjs');
 
 const DINGTALK_API_BASE = 'https://api.dingtalk.com';
 const CARD_CALLBACK_TOPIC = '/v1.0/card/instances/callback';
@@ -13,9 +14,12 @@ const COMMAND_LINE_HEIGHT_PX = 22;
 const COMMAND_MAX_VISIBLE_LINES = 3;
 const COMMAND_VERTICAL_BUFFER_PX = 6;
 const COMMAND_WRAP_COLUMNS = 32;
+const WS_STALE_BEFORE_SEND_MS = 10 * 60 * 1000;
+const WS_WATCHDOG_TIMEOUT_MS = 15 * 60 * 1000;
 
 function formatCommandForCard(command) {
-  const raw = String(command ?? '')
+  const raw = stripAnsi(String(command ?? ''))
+    .replace(/[\u200B-\u200D\uFEFF]/g, '')
     .replace(/\r\n/g, '\n')
     .replace(/\r/g, '\n');
   const lines = raw.split('\n').map((line) => line.replace(/[ \t]+$/g, ''));
@@ -177,9 +181,14 @@ function parseCallbackAction(payload) {
     contentObj?.params ||
     payload?.cardPrivateData?.params ||
     {};
+  const actionIds =
+    contentObj?.cardPrivateData?.actionIds ||
+    payload?.cardPrivateData?.actionIds ||
+    [];
+  const firstActionId = Array.isArray(actionIds) && actionIds.length > 0 ? actionIds[0] : '';
 
   const rawAction = String(
-    params.action ?? params.decision ?? params.cmd ?? params.value ?? ''
+    params.action ?? params.decision ?? params.cmd ?? params.value ?? firstActionId ?? ''
   )
     .trim()
     .toLowerCase();
@@ -207,6 +216,11 @@ function createDingTalkApprovalManager(options = {}) {
   let accessTokenExpiresAt = 0;
   let ws = null;
   let wsConnected = false;
+  let connectInFlight = null;
+  let lastWsActivityAt = 0;
+  let wsWatchdogTimer = null;
+  let relayLastSeenAt = 0;
+  let relayCount = 0;
   let stopped = false;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
@@ -248,6 +262,8 @@ function createDingTalkApprovalManager(options = {}) {
       deliveryMode: cfg.deliveryMode || 'card',
       configured,
       streamConnected: wsConnected,
+      relayCount,
+      relayLastSeenAt: relayLastSeenAt || null,
       targetType: cfg.targetType,
       localPopup: cfg.localPopup,
       timeoutSeconds: cfg.timeoutSeconds,
@@ -298,7 +314,110 @@ function createDingTalkApprovalManager(options = {}) {
     }
   }
 
+  function processCardCallbackPayload(payload, source = 'ws') {
+    const parsed = parseCallbackAction(payload);
+    const entry = pending.get(parsed.approvalId) || pending.get(parsed.outTrackId);
+
+    if (!entry) {
+      log(`Ignored callback (${source}) for unknown/expired approvalId=${parsed.approvalId}`);
+      return { handled: false, reason: 'UNKNOWN_OR_EXPIRED', approvalId: parsed.approvalId };
+    }
+
+    if (entry.allowedUserIds.length > 0 && parsed.userId && !entry.allowedUserIds.includes(parsed.userId)) {
+      log(`Rejected callback (${source}) from unauthorized userId=${parsed.userId} for approvalId=${parsed.approvalId}`);
+      return { handled: false, reason: 'UNAUTHORIZED', approvalId: parsed.approvalId };
+    }
+
+    if (!parsed.decision) {
+      log(`Ignored callback (${source}) with unrecognized action=${parsed.rawAction}`);
+      return { handled: false, reason: 'UNRECOGNIZED_ACTION', approvalId: parsed.approvalId };
+    }
+
+    pending.delete(entry.approvalId);
+    log(`Resolved approvalId=${entry.approvalId} decision=${parsed.decision} via=${source}`);
+    entry.resolve({
+      approved: parsed.decision === 'APPROVED',
+      status: parsed.decision,
+      channel: 'dingtalk',
+      approverUserId: parsed.userId || null,
+      callbackSource: source,
+    });
+    return { handled: true, approvalId: entry.approvalId, decision: parsed.decision };
+  }
+
+  function processBotMessagePayload(payload, source = 'ws') {
+    const userId = String(payload?.senderStaffId || payload?.senderId || '').trim();
+    const textContent = String(payload?.text?.content || '').trim();
+    const parsed = parseTextReplyAction(textContent);
+    if (!parsed.decision) return { handled: false, reason: 'NOT_AN_APPROVAL_REPLY' };
+
+    const textPending = [...pending.values()].filter((e) => e.deliveryMode === 'text');
+    if (textPending.length === 0) return { handled: false, reason: 'NO_PENDING_TEXT_APPROVAL' };
+
+    let entry = null;
+    if (parsed.code) {
+      entry = textPending.find((e) => e.code === parsed.code) || null;
+    } else if (textPending.length === 1) {
+      entry = textPending[0];
+    }
+    if (!entry) {
+      log(`Ignored text reply (${source}) without matching code: text="${textContent}"`);
+      return { handled: false, reason: 'CODE_MISMATCH' };
+    }
+
+    if (entry.allowedUserIds.length > 0 && userId && !entry.allowedUserIds.includes(userId)) {
+      log(`Rejected text reply (${source}) from unauthorized userId=${userId} for approvalId=${entry.approvalId}`);
+      return { handled: false, reason: 'UNAUTHORIZED' };
+    }
+
+    pending.delete(entry.approvalId);
+    log(`Resolved text approvalId=${entry.approvalId} decision=${parsed.decision} via=${source}`);
+    entry.resolve({
+      approved: parsed.decision === 'APPROVED',
+      status: parsed.decision,
+      channel: 'dingtalk',
+      approverUserId: userId || null,
+      callbackSource: source,
+    });
+
+    const webhook = typeof payload?.sessionWebhook === 'string' ? payload.sessionWebhook.trim() : '';
+    if (webhook) {
+      const replyMsg = parsed.decision === 'APPROVED'
+        ? `✅ 已记录审批结果：允许执行（验证码 ${entry.code}）`
+        : `⛔ 已记录审批结果：拒绝执行（验证码 ${entry.code}）`;
+      fetchFn(webhook, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ msgtype: 'text', text: { content: replyMsg } }),
+      }).catch(() => {});
+    }
+    return { handled: true, approvalId: entry.approvalId, decision: parsed.decision };
+  }
+
+  function handleExternalCallback(topic, rawPayload) {
+    let payload = rawPayload;
+    if (typeof payload === 'string') {
+      try {
+        payload = JSON.parse(payload);
+      } catch {
+        payload = {};
+      }
+    }
+    payload = payload && typeof payload === 'object' ? payload : {};
+    relayLastSeenAt = Date.now();
+    relayCount += 1;
+
+    if (topic === CARD_CALLBACK_TOPIC) {
+      return processCardCallbackPayload(payload, 'dsh-im-relay');
+    }
+    if (topic === BOT_MESSAGE_TOPIC) {
+      return processBotMessagePayload(payload, 'dsh-im-relay');
+    }
+    return { handled: false, reason: 'UNSUPPORTED_TOPIC' };
+  }
+
   function handleStreamMessage(rawText) {
+    lastWsActivityAt = Date.now();
     let frame;
     try {
       frame = JSON.parse(String(rawText));
@@ -330,34 +449,9 @@ function createDingTalkApprovalManager(options = {}) {
       } catch {
         payload = {};
       }
-      const parsed = parseCallbackAction(payload);
-      const entry = pending.get(parsed.approvalId) || pending.get(parsed.outTrackId);
-
       // Always ACK DingTalk promptly to prevent retries
       sendWsAck(messageId, { response: { status: 'SUCCESS' } });
-
-      if (!entry) {
-        log(`Ignored callback for unknown/expired approvalId=${parsed.approvalId}`);
-        return;
-      }
-
-      if (entry.allowedUserIds.length > 0 && parsed.userId && !entry.allowedUserIds.includes(parsed.userId)) {
-        log(`Rejected callback from unauthorized userId=${parsed.userId} for approvalId=${parsed.approvalId}`);
-        return;
-      }
-
-      if (!parsed.decision) {
-        log(`Ignored callback with unrecognized action=${parsed.rawAction}`);
-        return;
-      }
-
-      pending.delete(entry.approvalId);
-      entry.resolve({
-        approved: parsed.decision === 'APPROVED',
-        status: parsed.decision,
-        channel: 'dingtalk',
-        approverUserId: parsed.userId || null,
-      });
+      processCardCallbackPayload(payload, 'ws');
       return;
     }
 
@@ -369,51 +463,35 @@ function createDingTalkApprovalManager(options = {}) {
         payload = {};
       }
       sendWsAck(messageId, { response: { status: 'SUCCESS' } });
-
-      const userId = String(payload?.senderStaffId || payload?.senderId || '').trim();
-      const textContent = String(payload?.text?.content || '').trim();
-      const parsed = parseTextReplyAction(textContent);
-      if (!parsed.decision) return;
-
-      const textPending = [...pending.values()].filter((e) => e.deliveryMode === 'text');
-      if (textPending.length === 0) return;
-
-      let entry = null;
-      if (parsed.code) {
-        entry = textPending.find((e) => e.code === parsed.code) || null;
-      } else if (textPending.length === 1) {
-        entry = textPending[0];
-      }
-      if (!entry) {
-        log(`Ignored text reply without matching code: text="${textContent}"`);
-        return;
-      }
-
-      if (entry.allowedUserIds.length > 0 && userId && !entry.allowedUserIds.includes(userId)) {
-        log(`Rejected text reply from unauthorized userId=${userId} for approvalId=${entry.approvalId}`);
-        return;
-      }
-
-      pending.delete(entry.approvalId);
-      entry.resolve({
-        approved: parsed.decision === 'APPROVED',
-        status: parsed.decision,
-        channel: 'dingtalk',
-        approverUserId: userId || null,
-      });
-
-      const webhook = typeof payload?.sessionWebhook === 'string' ? payload.sessionWebhook.trim() : '';
-      if (webhook) {
-        const replyMsg = parsed.decision === 'APPROVED'
-          ? `✅ 已记录审批结果：允许执行（验证码 ${entry.code}）`
-          : `⛔ 已记录审批结果：拒绝执行（验证码 ${entry.code}）`;
-        fetchFn(webhook, {
-          method: 'POST',
-          headers: { 'Content-Type': 'application/json' },
-          body: JSON.stringify({ msgtype: 'text', text: { content: replyMsg } }),
-        }).catch(() => {});
-      }
+      processBotMessagePayload(payload, 'ws');
     }
+  }
+
+  function stopWsWatchdog() {
+    if (wsWatchdogTimer) {
+      clearInterval(wsWatchdogTimer);
+      wsWatchdogTimer = null;
+    }
+  }
+
+  function startWsWatchdog() {
+    stopWsWatchdog();
+    wsWatchdogTimer = setInterval(() => {
+      if (stopped || !wsConnected || !ws) return;
+      if (lastWsActivityAt > 0 && Date.now() - lastWsActivityAt > WS_WATCHDOG_TIMEOUT_MS) {
+        log('Stream WebSocket heartbeat silent timeout; reconnecting...');
+        const stale = ws;
+        ws = null;
+        wsConnected = false;
+        try {
+          stale.close();
+        } catch {
+          // ignore
+        }
+        scheduleReconnect();
+      }
+    }, 30000);
+    wsWatchdogTimer.unref?.();
   }
 
   function scheduleReconnect() {
@@ -427,97 +505,163 @@ function createDingTalkApprovalManager(options = {}) {
     reconnectTimer.unref?.();
   }
 
-  async function connectStream() {
+  async function connectStream(opts = {}) {
     if (stopped) return false;
+    const force = Boolean(opts && opts.force);
     const cfg = reloadConfig();
     if (!isConfigComplete(cfg)) return false;
-    if (ws && (ws.readyState === 0 || ws.readyState === 1)) return wsConnected;
 
-    try {
-      const subscriptions = [{ type: 'CALLBACK', topic: CARD_CALLBACK_TOPIC }];
-      if (cfg.deliveryMode === 'text') {
-        subscriptions.push({ type: 'CALLBACK', topic: BOT_MESSAGE_TOPIC });
-      }
-      const openRes = await fetchFn(`${cfg.apiBase}/v1.0/gateway/connections/open`, {
-        method: 'POST',
-        headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({
-          clientId: cfg.clientId,
-          clientSecret: cfg.clientSecret,
-          subscriptions,
-          ua: 'dsh-xshell-bridge/1.2',
-          localIp: '127.0.0.1',
-        }),
-      });
-      const openData = await openRes.json().catch(() => ({}));
-      if (!openRes.ok || !openData.endpoint || !openData.ticket) {
-        throw new Error(`STREAM_OPEN_ERROR:${openRes.status}:${openData.message || openData.code || 'unknown'}`);
-      }
-
-      const sep = openData.endpoint.includes('?') ? '&' : '?';
-      const wsUrl = `${openData.endpoint}${sep}ticket=${encodeURIComponent(openData.ticket)}`;
-
-      await new Promise((resolve, reject) => {
-        const socket = new WebSocketCtor(wsUrl);
-        ws = socket;
-        let settled = false;
-
-        const openTimer = setTimeout(() => {
-          if (!settled) {
-            settled = true;
-            try {
-              socket.close();
-            } catch {
-              // ignore
-            }
-            reject(new Error('STREAM_WS_OPEN_TIMEOUT'));
-          }
-        }, 10000);
-
-        socket.addEventListener('open', () => {
-          clearTimeout(openTimer);
-          wsConnected = true;
-          reconnectAttempt = 0;
-          lastError = null;
-          log('Stream WebSocket connected (card callback topic only)');
-          if (!settled) {
-            settled = true;
-            resolve();
-          }
-        });
-
-        socket.addEventListener('message', (evt) => {
-          handleStreamMessage(evt.data);
-        });
-
-        socket.addEventListener('error', () => {
-          lastError = 'STREAM_WS_ERROR';
-          if (!settled) {
-            settled = true;
-            clearTimeout(openTimer);
-            reject(new Error('STREAM_WS_ERROR'));
-          }
-        });
-
-        socket.addEventListener('close', () => {
-          clearTimeout(openTimer);
-          wsConnected = false;
-          if (ws === socket) ws = null;
-          if (!settled) {
-            settled = true;
-            reject(new Error('STREAM_WS_CLOSED'));
-          }
-          scheduleReconnect();
-        });
-      });
-
+    if (!force && ws && ws.readyState === 1 && wsConnected) {
       return true;
-    } catch (err) {
-      lastError = err?.message || 'STREAM_CONNECT_FAILED';
-      log(`Stream connect failed: ${lastError}`);
-      scheduleReconnect();
-      return false;
     }
+    if (!force && connectInFlight) {
+      return await connectInFlight;
+    }
+
+    if (force && ws) {
+      const oldSocket = ws;
+      ws = null;
+      wsConnected = false;
+      try {
+        oldSocket.close();
+      } catch {
+        // ignore
+      }
+    }
+
+    const attempt = (async () => {
+      try {
+        const subscriptions = [{ type: 'CALLBACK', topic: CARD_CALLBACK_TOPIC }];
+        if (cfg.deliveryMode === 'text') {
+          subscriptions.push({ type: 'CALLBACK', topic: BOT_MESSAGE_TOPIC });
+        }
+        const openRes = await fetchFn(`${cfg.apiBase}/v1.0/gateway/connections/open`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({
+            clientId: cfg.clientId,
+            clientSecret: cfg.clientSecret,
+            subscriptions,
+            ua: 'dsh-xshell-bridge/1.3',
+            localIp: '127.0.0.1',
+          }),
+        });
+        const openData = await openRes.json().catch(() => ({}));
+        if (!openRes.ok || !openData.endpoint || !openData.ticket) {
+          throw new Error(`STREAM_OPEN_ERROR:${openRes.status}:${openData.message || openData.code || 'unknown'}`);
+        }
+        if (stopped) return false;
+
+        // Close any leftover socket before binding the new one
+        if (ws) {
+          const prev = ws;
+          ws = null;
+          wsConnected = false;
+          try {
+            prev.close();
+          } catch {
+            // ignore
+          }
+        }
+
+        const sep = openData.endpoint.includes('?') ? '&' : '?';
+        const wsUrl = `${openData.endpoint}${sep}ticket=${encodeURIComponent(openData.ticket)}`;
+
+        await new Promise((resolve, reject) => {
+          const socket = new WebSocketCtor(wsUrl);
+          ws = socket;
+          let settled = false;
+
+          const openTimer = setTimeout(() => {
+            if (!settled) {
+              settled = true;
+              try {
+                socket.close();
+              } catch {
+                // ignore
+              }
+              if (ws === socket) {
+                ws = null;
+                wsConnected = false;
+              }
+              reject(new Error('STREAM_WS_OPEN_TIMEOUT'));
+            }
+          }, 10000);
+
+          socket.addEventListener('open', () => {
+            clearTimeout(openTimer);
+            if (stopped || ws !== socket) {
+              try {
+                socket.close();
+              } catch {
+                // ignore
+              }
+              if (!settled) {
+                settled = true;
+                resolve();
+              }
+              return;
+            }
+            wsConnected = true;
+            lastWsActivityAt = Date.now();
+            reconnectAttempt = 0;
+            lastError = null;
+            startWsWatchdog();
+            log(`Stream WebSocket connected (${cfg.deliveryMode === 'text' ? 'card+bot topics' : 'card callback topic only'})`);
+            if (!settled) {
+              settled = true;
+              resolve();
+            }
+          });
+
+          socket.addEventListener('message', (evt) => {
+            if (ws !== socket) return;
+            handleStreamMessage(evt.data);
+          });
+
+          socket.addEventListener('error', () => {
+            if (ws !== socket) return;
+            lastError = 'STREAM_WS_ERROR';
+            if (!settled) {
+              settled = true;
+              clearTimeout(openTimer);
+              reject(new Error('STREAM_WS_ERROR'));
+            }
+          });
+
+          socket.addEventListener('close', () => {
+            clearTimeout(openTimer);
+            const isCurrent = ws === socket;
+            if (isCurrent) {
+              wsConnected = false;
+              ws = null;
+              stopWsWatchdog();
+            }
+            if (!settled) {
+              settled = true;
+              reject(new Error('STREAM_WS_CLOSED'));
+            }
+            if (isCurrent && !stopped) {
+              scheduleReconnect();
+            }
+          });
+        });
+
+        return wsConnected;
+      } catch (err) {
+        lastError = err?.message || 'STREAM_CONNECT_FAILED';
+        log(`Stream connect failed: ${lastError}`);
+        scheduleReconnect();
+        return false;
+      } finally {
+        if (connectInFlight === attempt) {
+          connectInFlight = null;
+        }
+      }
+    })();
+
+    connectInFlight = attempt;
+    return await attempt;
   }
 
   async function sendApprovalCard({ approvalId, sessionLabel, reason, command, timeoutSeconds }) {
@@ -689,9 +833,10 @@ function createDingTalkApprovalManager(options = {}) {
       return { ok: false, skipped: true, error: 'DINGTALK_NOT_CONFIGURED' };
     }
 
-    // Ensure Stream callback channel is up before delivering the interactive card
-    if (!wsConnected) {
-      const ok = await connectStream();
+    // Ensure Stream callback channel is up and fresh before delivering the interactive card
+    const isStaleSocket = wsConnected && lastWsActivityAt > 0 && Date.now() - lastWsActivityAt > WS_STALE_BEFORE_SEND_MS;
+    if (!wsConnected || isStaleSocket) {
+      const ok = await connectStream({ force: isStaleSocket });
       if (!ok) {
         return { ok: false, skipped: false, error: lastError || 'STREAM_NOT_CONNECTED' };
       }
@@ -965,6 +1110,7 @@ function createDingTalkApprovalManager(options = {}) {
 
   function stop() {
     stopped = true;
+    stopWsWatchdog();
     closeBindSocket();
     if (reconnectTimer) {
       clearTimeout(reconnectTimer);
@@ -975,14 +1121,16 @@ function createDingTalkApprovalManager(options = {}) {
       entry.resolve({ approved: false, status: 'ABORTED', channel: 'dingtalk' });
     }
     if (ws) {
+      const old = ws;
+      ws = null;
       try {
-        ws.close();
+        old.close();
       } catch {
         // ignore
       }
-      ws = null;
     }
     wsConnected = false;
+    lastWsActivityAt = 0;
   }
 
   return {
@@ -993,6 +1141,7 @@ function createDingTalkApprovalManager(options = {}) {
     connectStream,
     requestDingTalkApproval,
     updateApprovalCard,
+    handleExternalCallback,
     startBindCapture,
     getBindStatus,
     cancelBindCapture,

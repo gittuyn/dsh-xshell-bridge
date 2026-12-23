@@ -3,7 +3,7 @@
  *
  * Tabs:
  *   1. overview  — Version, Bridge / Review Host / DingTalk status, Xshell sessions, quick actions
- *   2. ai-review — AI safety review toggle, mode (session/fixed/ollama), DSH model & reasoning picker, live test
+ *   2. ai-review — Security review mode (AI / Manual / Full), DSH model & reasoning picker, live test
  *   3. dingtalk  — DingTalk approval (card button vs text-reply minimal mode), auto-detect, bind userId by message, live test
  *   4. xshell    — Exact dsh-xshell-agent.js path, Xshell 8 quick command bar guide, embedded terminal command
  *
@@ -19,7 +19,7 @@ window.__ModuleLoader__.load({
     var h = React.createElement;
 
     var PACKAGE_ID = "dsh-xshell-bridge";
-    var STYLE_ID = PACKAGE_ID + "-panel-styles-v5";
+    var STYLE_ID = PACKAGE_ID + "-panel-styles-v6";
     var STATE_PATH = "/dsh-xshell-bridge/state";
     var AI_REVIEW_PATH = "/dsh-xshell-bridge/ai-review";
     var AI_REVIEW_TEST_PATH = "/dsh-xshell-bridge/ai-review/test";
@@ -44,9 +44,33 @@ window.__ModuleLoader__.load({
 
     var TABS = [
       { id: "overview", label: "概览与会话" },
-      { id: "ai-review", label: "AI 安全审查" },
+      { id: "ai-review", label: "安全审查" },
       { id: "dingtalk", label: "钉钉审批" },
       { id: "xshell", label: "Xshell 挂载指引" },
+    ];
+
+    var REVIEW_MODE_OPTIONS = [
+      {
+        value: "ai",
+        title: "AI 自动审查",
+        badge: "推荐",
+        desc: "高危命令先由 AI 审查：低风险自动放行，高风险转人工并在「触发原因」显示 AI 简要判断说明。",
+        danger: false,
+      },
+      {
+        value: "manual",
+        title: "手动审查",
+        badge: "严格",
+        desc: "高危命令不经 AI 放行，直接弹出本机审批窗口 / 钉钉审批卡片，等待人工点击确认。",
+        danger: false,
+      },
+      {
+        value: "full",
+        title: "完全权限",
+        badge: "高危",
+        desc: "不需要 AI 与人工审查，所有 SSH 命令与按键直接执行（仅保留多标签页防发错会话校验）。",
+        danger: true,
+      },
     ];
 
     var MODE_OPTIONS = [
@@ -79,6 +103,8 @@ window.__ModuleLoader__.load({
       "color:var(--dsw-alias-state-success-primary,#16a34a)}",
       ".dxb-badge--warn{background:color-mix(in srgb,var(--dsw-alias-state-warn-primary,#d97706) 16%,transparent);",
       "color:var(--dsw-alias-state-warn-primary,#d97706)}",
+      ".dxb-badge--danger{background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 16%,transparent);",
+      "color:var(--dsw-alias-state-error-primary,#dc2626)}",
       ".dxb-badge--off{background:color-mix(in srgb,var(--dsw-alias-label-secondary,#6b7280) 14%,transparent);",
       "color:var(--dsw-alias-label-secondary,#6b7280)}",
       /* Tab bar */
@@ -94,6 +120,7 @@ window.__ModuleLoader__.load({
       ".dxb-tab__dot{width:7px;height:7px;border-radius:999px;background:var(--dsw-alias-state-idle-primary,#9ca3af)}",
       ".dxb-tab__dot--ok{background:var(--dsw-alias-state-success-primary,#16a34a)}",
       ".dxb-tab__dot--warn{background:var(--dsw-alias-state-warn-primary,#d97706)}",
+      ".dxb-tab__dot--danger{background:var(--dsw-alias-state-error-primary,#dc2626)}",
       /* Cards */
       ".dxb-card{border-radius:var(--dsw-radius-sm,12px);padding:16px 18px;display:flex;flex-direction:column;gap:12px;",
       "background:var(--dsw-alias-bg-layer-1,var(--dsw-alias-bg-base));",
@@ -191,6 +218,16 @@ window.__ModuleLoader__.load({
       "background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-base));border:1px solid var(--dsw-alias-border-l1,rgba(127,127,127,.18))}",
       ".dxb-stat-tile__k{font-size:11px;color:var(--dsw-alias-label-secondary)}",
       ".dxb-stat-tile__v{font-size:13px;font-weight:600;color:var(--dsw-alias-label-primary)}",
+      ".dxb-mode-grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(210px,1fr));gap:10px}",
+      ".dxb-mode-card{display:flex;flex-direction:column;gap:6px;padding:12px 13px;border-radius:10px;text-align:left;cursor:pointer;",
+      "font:inherit;background:var(--dsw-alias-bg-layer-2,var(--dsw-alias-bg-base));color:var(--dsw-alias-label-primary);",
+      "border:1.5px solid var(--dsw-alias-border-l1,rgba(127,127,127,.22));transition:border-color .12s ease,background-color .12s ease}",
+      ".dxb-mode-card:hover{border-color:var(--dsw-alias-label-secondary)}",
+      ".dxb-mode-card--active{border-color:#2563eb;background:rgba(37,99,235,.09)}",
+      ".dxb-mode-card--danger.dxb-mode-card--active{border-color:var(--dsw-alias-state-error-primary,#dc2626);",
+      "background:color-mix(in srgb,var(--dsw-alias-state-error-primary,#dc2626) 11%,transparent)}",
+      ".dxb-mode-card__head{display:flex;align-items:center;justify-content:space-between;gap:8px;font-weight:600;font-size:13px}",
+      ".dxb-mode-card__desc{font-size:12px;line-height:1.45;color:var(--dsw-alias-label-secondary)}",
     ].join("");
 
     function installStyles() {
@@ -530,8 +567,9 @@ window.__ModuleLoader__.load({
       var notice = _notice[0];
       var setNotice = _notice[1];
 
-      // AI Review form
+      // Security Review & AI Review form
       var _form = React.useState({
+        reviewMode: "manual",
         enabled: false,
         mode: "session",
         provider: "",
@@ -609,8 +647,12 @@ window.__ModuleLoader__.load({
       function syncFormsFromState(data) {
         if (data && data.aiReview) {
           var cfg = data.aiReview;
+          var resolvedReviewMode = (cfg.reviewMode === "ai" || cfg.reviewMode === "manual" || cfg.reviewMode === "full")
+            ? cfg.reviewMode
+            : (cfg.enabled ? "ai" : "manual");
           setForm({
-            enabled: Boolean(cfg.enabled),
+            reviewMode: resolvedReviewMode,
+            enabled: resolvedReviewMode === "ai",
             mode: cfg.mode || "session",
             provider: cfg.provider || "",
             model: cfg.model || (cfg.mode === "ollama" ? (cfg.ollamaModel || "qwen3.8:27b") : ""),
@@ -673,6 +715,12 @@ window.__ModuleLoader__.load({
         setForm(function (prev) {
           var next = Object.assign({}, prev);
           next[key] = value;
+          if (key === "reviewMode") {
+            next.enabled = value === "ai";
+          }
+          if (key === "enabled") {
+            next.reviewMode = value ? "ai" : (prev.reviewMode === "full" ? "full" : "manual");
+          }
           if (key === "mode") {
             if (value === "ollama" && !next.model) next.model = "qwen3.8:27b";
             if (value === "ollama" && !next.endpoint) next.endpoint = "http://127.0.0.1:11434";
@@ -721,15 +769,20 @@ window.__ModuleLoader__.load({
         apiFetch(AI_REVIEW_PATH, {
           method: "POST",
           headers: { "content-type": "application/json" },
-          body: JSON.stringify(form),
+          body: JSON.stringify(Object.assign({}, form, { enabled: form.reviewMode === "ai" })),
         })
           .then(function (res) {
             if (res && res.ok) {
+              var modeLabel = form.reviewMode === "full"
+                ? "完全权限（免审查直接执行）"
+                : form.reviewMode === "ai"
+                  ? "AI 自动审查（" + form.mode + "）"
+                  : "手动审查（高危命令人工确认）";
               setNotice({
-                tone: "ok",
+                tone: form.reviewMode === "full" ? "warn" : "ok",
                 text: res.reloaded
-                  ? "AI 审查配置已保存并热加载到 Bridge（立即生效，无需重启 DSH）。"
-                  : "AI 审查配置已保存到 ai-review.json（Bridge 启动后将自动生效）。",
+                  ? "审查模式已切换为「" + modeLabel + "」并热加载到 Bridge（立即生效，无需重启 DSH）。"
+                  : "审查配置「" + modeLabel + "」已保存到 ai-review.json（Bridge 启动后将自动生效）。",
               });
               loadState(false);
             } else {
@@ -769,8 +822,19 @@ window.__ModuleLoader__.load({
         setNotice(null);
         apiFetch(DINGTALK_DETECT_PATH, { method: "GET" })
           .then(function (res) {
-            var d = res && res.detected;
-            if (res && res.ok && d && d.found) {
+            if (!res || !res.ok) {
+              var errMsg = (res && res.error) ? String(res.error) : "UNKNOWN_ERROR";
+              var is404 = errMsg.indexOf("404") !== -1;
+              setNotice({
+                tone: "err",
+                text: is404
+                  ? "读取 DSH 钉钉配置失败（" + errMsg + "）：后端插件路由尚未加载，请重启 DeepSeek Harness 后再试。"
+                  : "读取 DSH 钉钉配置失败：" + errMsg,
+              });
+              return;
+            }
+            var d = res.detected;
+            if (d && d.found) {
               setDtForm(function (prev) {
                 var next = Object.assign({}, prev);
                 if (d.clientId) next.clientId = d.clientId;
@@ -991,6 +1055,21 @@ window.__ModuleLoader__.load({
           });
       }
 
+      function buildDingTalkEditorUrl(templateId) {
+        var tid = String(templateId || "").trim();
+        if (!tid) return "https://open-dev.dingtalk.com/fe/card";
+        return "https://card.dingtalk.com/editor?scene=open_platform&templateId=" + encodeURIComponent(tid);
+      }
+
+      function openDingTalkEditor() {
+        var url = buildDingTalkEditorUrl(dtForm.cardTemplateId);
+        try {
+          window.open(url, "_blank", "noopener,noreferrer");
+        } catch (e) {
+          copyText(url, function () {});
+        }
+      }
+
       function runDingTalkTest() {
         setBusy("test-dt");
         setDtTestResult(null);
@@ -1104,6 +1183,7 @@ window.__ModuleLoader__.load({
       var plugin = (state && state.plugin) || {};
       var bridge = (state && state.bridge) || {};
       var reviewHost = (state && state.reviewHost) || {};
+      var dingtalkRelay = (state && state.dingtalkRelay) || {};
       var sessions = (state && state.sessions) || [];
       var catalog = (state && state.catalog) || [];
       var dtLive = bridge.dingtalk || null;
@@ -1189,13 +1269,15 @@ window.__ModuleLoader__.load({
               h(
                 "div",
                 { className: "dxb-stat-tile" },
-                h("span", { className: "dxb-stat-tile__k" }, "AI 自动安全审查"),
+                h("span", { className: "dxb-stat-tile__k" }, "命令安全审查模式"),
                 h(
                   "span",
                   { className: "dxb-stat-tile__v" },
-                  form.enabled
-                    ? ("已启用 · " + form.mode + (reviewHost.running ? " (宿主在线)" : ""))
-                    : "未启用（直接人工审批）"
+                  form.reviewMode === "full"
+                    ? "⚠️ 完全权限（免审查直接执行）"
+                    : form.reviewMode === "ai"
+                      ? ("AI 自动审查 · " + form.mode + (reviewHost.running ? " (宿主在线)" : ""))
+                      : "手动审查（高危命令人工审批）"
                 )
               ),
               h(
@@ -1304,58 +1386,109 @@ window.__ModuleLoader__.load({
       }
 
       function renderAiReviewTab() {
+        var reviewBadgeClass = form.reviewMode === "full"
+          ? "dxb-badge dxb-badge--danger"
+          : form.reviewMode === "ai"
+            ? "dxb-badge dxb-badge--ok"
+            : "dxb-badge dxb-badge--off";
+        var reviewBadgeText = form.reviewMode === "full"
+          ? "完全权限 · 免审查直接执行"
+          : form.reviewMode === "ai"
+            ? ("AI 自动审查 · " + form.mode)
+            : "手动审查 · 高危命令人工确认";
+
         return h(
           "section",
           { className: "dxb-card" },
           h(
             "h3",
             { className: "dxb-card__title" },
-            h("span", null, "AI 自动安全审查设置"),
-            h(
-              "span",
-              { className: "dxb-badge " + (form.enabled ? "dxb-badge--ok" : "dxb-badge--off") },
-              form.enabled ? ("已启用 · " + form.mode) : "未启用（高危命令直接人工审批）"
-            )
+            h("span", null, "命令安全审查模式设置"),
+            h("span", { className: reviewBadgeClass }, reviewBadgeText)
           ),
           h(
             "p",
             { className: "dxb-desc" },
-            "高危/变更命令触发审批策略时，先交由所选模型判定 allow（低风险自动放行）或 escalate（转本机弹窗/钉钉人工确认）；失败或超时始终 fail-closed 转人工。"
+            "可在「AI 自动审查」、「手动审查」、「完全权限」三种模式间自由切换，保存后热加载到 Bridge 立即生效（配置文件：%LOCALAPPDATA%\\dsh-xshell-bridge\\ai-review.json）。"
           ),
           h(
             "form",
             { className: "dxb-form", onSubmit: saveAiReview },
             h(
-              "label",
-              { className: "dxb-switch" },
-              h("input", {
-                type: "checkbox",
-                checked: Boolean(form.enabled),
-                onChange: function (e) { updateField("enabled", e.target.checked); },
-              }),
-              h("span", null, "启用 AI 自动安全审查（写入 %LOCALAPPDATA%\\dsh-xshell-bridge\\ai-review.json）")
-            ),
-
-            h(
               "div",
               { className: "dxb-field" },
-              h("label", null, "审查模式 (mode)"),
-              h(ThemedDropdown, {
-                options: MODE_OPTIONS,
-                value: form.mode,
-                onChange: function (val) { updateField("mode", val); },
-              })
+              h("label", null, "审查模式 (reviewMode)"),
+              h(
+                "div",
+                { className: "dxb-mode-grid", role: "radiogroup", "aria-label": "审查模式" },
+                REVIEW_MODE_OPTIONS.map(function (opt) {
+                  var selected = form.reviewMode === opt.value;
+                  var cardClass = "dxb-mode-card" +
+                    (selected ? " dxb-mode-card--active" : "") +
+                    (opt.danger ? " dxb-mode-card--danger" : "");
+                  var badgeCls = opt.danger
+                    ? "dxb-badge dxb-badge--danger"
+                    : (opt.value === "ai" ? "dxb-badge dxb-badge--ok" : "dxb-badge dxb-badge--off");
+                  return h(
+                    "button",
+                    {
+                      key: opt.value,
+                      type: "button",
+                      role: "radio",
+                      "aria-checked": selected,
+                      className: cardClass,
+                      onClick: function () { updateField("reviewMode", opt.value); },
+                    },
+                    h(
+                      "div",
+                      { className: "dxb-mode-card__head" },
+                      h("span", null, (selected ? "● " : "○ ") + opt.title),
+                      h("span", { className: badgeCls }, opt.badge)
+                    ),
+                    h("div", { className: "dxb-mode-card__desc" }, opt.desc)
+                  );
+                })
+              )
             ),
 
-            form.mode === "session"
+            form.reviewMode === "full"
               ? h(
                   "div",
-                  { className: "dxb-notice" },
-                  "session 模式自动跟随当前发起 Xshell 工具调用的 DSH 会话模型，无需单独填密钥。注意：面板测试或独立 CLI 无会话上下文，测试时会按安全策略转人工。"
+                  { className: "dxb-notice dxb-notice--err" },
+                  "⚠️ 已选择「完全权限」模式：保存后，所有通过 xshell_exec / xshell_send_keys 下发的命令与按键都将跳过 AI 审查与本机/钉钉人工审批直接执行！请仅在受信任的个人或测试环境开启，生产环境强烈建议切回「AI 自动审查」或「手动审查」。"
                 )
               : null,
 
-            form.mode === "fixed"
+            form.reviewMode === "manual"
+              ? h(
+                  "div",
+                  { className: "dxb-notice" },
+                  "当前为「手动审查」模式：只读诊断与低风险操作自动放行；命中高危/变更策略的命令会直接弹出本机审批窗口和/或钉钉审批卡片等待人工确认，不会由 AI 自动放行。"
+                )
+              : null,
+
+            form.reviewMode === "ai"
+              ? h(
+                  "div",
+                  { className: "dxb-field" },
+                  h("label", null, "AI 审查模型来源 (mode)"),
+                  h(ThemedDropdown, {
+                    options: MODE_OPTIONS,
+                    value: form.mode,
+                    onChange: function (val) { updateField("mode", val); },
+                  })
+                )
+              : null,
+
+            form.reviewMode === "ai" && form.mode === "session"
+              ? h(
+                  "div",
+                  { className: "dxb-notice" },
+                  "session 模式自动跟随当前发起 Xshell 工具调用的 DSH 会话模型，无需单独填密钥。注意：外部 MCP 客户端（如 Antigravity）或面板测试无 DSH 会话上下文，如需跨客户端生效请改选 fixed 或 ollama。"
+                )
+              : null,
+
+            form.reviewMode === "ai" && form.mode === "fixed"
               ? h(
                   "div",
                   { className: "dxb-subbox" },
@@ -1481,7 +1614,7 @@ window.__ModuleLoader__.load({
                 )
               : null,
 
-            form.mode === "ollama"
+            form.reviewMode === "ai" && form.mode === "ollama"
               ? h(
                   "div",
                   { className: "dxb-subbox" },
@@ -1563,7 +1696,7 @@ window.__ModuleLoader__.load({
                 )
               : null,
 
-            form.mode === "session"
+            form.reviewMode === "ai" && form.mode === "session"
               ? h(
                   "div",
                   { className: "dxb-row" },
@@ -1610,18 +1743,20 @@ window.__ModuleLoader__.load({
                 },
                 busy === "save-ai" ? "保存中..." : "保存并热加载"
               ),
-              h(
-                "button",
-                {
-                  type: "button",
-                  className: "dxb-btn",
-                  onClick: function () { setShowPrompt(!showPrompt); },
-                },
-                showPrompt ? "收起审查提示词" : "自定义审查提示词 (可选)"
-              )
+              form.reviewMode === "ai"
+                ? h(
+                    "button",
+                    {
+                      type: "button",
+                      className: "dxb-btn",
+                      onClick: function () { setShowPrompt(!showPrompt); },
+                    },
+                    showPrompt ? "收起审查提示词" : "自定义审查提示词 (可选)"
+                  )
+                : null
             ),
 
-            showPrompt
+            form.reviewMode === "ai" && showPrompt
               ? h(
                   "div",
                   { className: "dxb-field" },
@@ -1787,7 +1922,7 @@ window.__ModuleLoader__.load({
                             className: "dxb-link-btn",
                             onClick: function () { setShowTplGuide(!showTplGuide); },
                           },
-                          showTplGuide ? "收起模板使用说明" : "模板使用说明"
+                          showTplGuide ? "收起模板更新与搭建指引" : "模板更新与搭建指引"
                         )
                       )
                     ),
@@ -1801,6 +1936,28 @@ window.__ModuleLoader__.load({
                     h(
                       "div",
                       { className: "dxb-actions", style: { marginTop: "4px" } },
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dxb-btn",
+                          onClick: openDingTalkEditor,
+                        },
+                        dtForm.cardTemplateId ? "打开当前模板编辑器" : "打开钉钉卡片平台"
+                      ),
+                      h(
+                        "button",
+                        {
+                          type: "button",
+                          className: "dxb-btn",
+                          onClick: function () {
+                            copyText(buildDingTalkEditorUrl(dtForm.cardTemplateId), function (ok) {
+                              if (ok) flashCopied("dt-editor-url");
+                            });
+                          },
+                        },
+                        copied === "dt-editor-url" ? "已复制编辑地址" : "复制编辑地址"
+                      ),
                       h(
                         "button",
                         {
@@ -1828,24 +1985,52 @@ window.__ModuleLoader__.load({
                           className: "dxb-btn",
                           onClick: function () { setShowTplGuide(!showTplGuide); },
                         },
-                        showTplGuide ? "隐藏使用说明" : "查看卡片搭建说明"
+                        showTplGuide ? "隐藏更新指引" : "卡片模板更新指引"
                       )
                     ),
                     showTplGuide
                       ? h(
                           "div",
-                          { className: "dxb-notice", style: { marginTop: "6px" } },
-                          h("div", { className: "dxb-step-label", style: { marginBottom: "6px" } }, "标准钉钉审批卡片模板使用说明（含 3 行命令滑动区 + 防误触按钮）"),
+                          { className: "dxb-notice", style: { marginTop: "6px" }, "data-section": "dingtalk-template-guide" },
+                          h("div", { className: "dxb-step-label", style: { marginBottom: "6px" } }, "一、更新已有审批卡片模板（就地修改，保留原模板 ID）"),
+                          h(
+                            "div",
+                            { className: "dxb-codebox", style: { marginBottom: "8px" } },
+                            h("code", null, buildDingTalkEditorUrl(dtForm.cardTemplateId)),
+                            h(
+                              "button",
+                              {
+                                type: "button",
+                                className: "dxb-btn dxb-btn--sm",
+                                onClick: function () {
+                                  copyText(buildDingTalkEditorUrl(dtForm.cardTemplateId), function (ok) {
+                                    if (ok) flashCopied("dt-editor-url-box");
+                                  });
+                                },
+                              },
+                              copied === "dt-editor-url-box" ? "已复制" : "复制直达链接"
+                            )
+                          ),
+                          h(
+                            "ol",
+                            { className: "dxb-steps" },
+                            h("li", null, "在已登录钉钉开发者账号的浏览器中点击上方「打开当前模板编辑器」（或打开卡片列表 https://open-dev.dingtalk.com/fe/card 找到目标模板点「编辑」）。注意：https://card.dingtalk.com 根域名不会自动跳转编辑页，请务必使用带 /editor?scene=open_platform&templateId=... 的直达链接。"),
+                            h("li", null, "修复命令滚动框顶部空白：在左侧大纲树选中「滚动容器」（node_appr_command_scroller）→ 将「滚动区域高度」改为绑定变量 commandHeight，将「容器高度」设为自适应且默认数值清为 0（原 100 会导致顶部留白），「最大高度」设为 72，上下左右外边距设为 0。"),
+                            h("li", null, "选中滚动容器内的命令「基础文本」（node_appr_command）→ 确认最大行数为 200、上下左右外边距均为 0。"),
+                            h("li", null, "完整显示 AI 简要判断说明：选中触发原因「基础文本」（node_appr_reason_val）→ 将最大行数调为 4（确保 15~55 字中文判断说明不被截断）。"),
+                            h("li", null, "点击右上角「保存」→「发布」（模板 ID 不变，无需修改插件配置）；返回本页点击「发送测试钉钉审批」即可验收效果。")
+                          ),
+                          h("div", { className: "dxb-step-label", style: { marginTop: "10px", marginBottom: "6px" } }, "二、首次从零新建审批卡片模板"),
                           h(
                             "ol",
                             { className: "dxb-steps" },
                             h("li", null, "在钉钉开放平台为机器人应用开通「Card.Instance.Write」权限，并确认接收模式为「Stream 模式」。"),
-                            h("li", null, "打开钉钉卡片平台（https://card.dingtalk.com）→ 新建「消息卡片 / 互动卡片」模板，可导入导出的 dingtalk-card-template-scroll3.json 或按以下变量搭建："),
-                            h("li", null, "必填变量：字符串 title、sessionLabel、reason、command、status、approvalId、flowStatus；数字 commandHeight（自动按 1~3 行计算滚动区高度）；布尔 showButtons（审批后自动隐藏按钮）。"),
+                            h("li", null, "打开 https://open-dev.dingtalk.com/fe/card （或 https://card.dingtalk.com/card-builder）→ 新建「消息卡片 / 互动卡片」模板，可导入导出的 dingtalk-card-template-scroll3.json 或按以下变量搭建："),
+                            h("li", null, "必填变量：字符串 title、sessionLabel、reason、command、status、approvalId、flowStatus；数字 commandHeight（Bridge 按 1/2/3+ 行自动传 28/50/72）；字符串或布尔 showButtons（审批后自动隐藏按钮）。"),
                             h("li", null, "按钮回传参数（事件选「回传请求 Request」）：允许按钮传 {\"action\":\"approve\",\"approvalId\":\"${approvalId}\"}；拒绝按钮传 {\"action\":\"deny\",\"approvalId\":\"${approvalId}\"}。"),
-                            h("li", null, "点击「保存并发布」，将生成的 cardTemplateId（形如 xxxx.schema）粘贴到上方输入框，点击「保存并热加载」即可生效。同一企业内模板只需发布一次，全员共用。")
+                            h("li", null, "点击「保存并发布」，将生成的 cardTemplateId（形如 xxxx.schema）粘贴到上方输入框并「保存并热加载」。同一企业内模板只需发布一次，全员共用。")
                           ),
-                          h("p", { className: "dxb-desc", style: { marginTop: "6px" } }, "提示：若暂时不想建卡片模板，可将上方「审批消息方式」切换为「纯文本回复极简模式」，免模板免卡片权限即可使用。")
+                          h("p", { className: "dxb-desc", style: { marginTop: "6px" } }, "提示：钉钉官方未开放修改卡片模板布局的 REST API，模板样式更新需在卡片平台页面点击发布；若不想维护模板，可将上方「审批消息方式」切换为「纯文本回复极简模式」。")
                         )
                       : null
                   )
@@ -2004,10 +2189,20 @@ window.__ModuleLoader__.load({
               ? h("pre", { className: "dxb-pre" }, JSON.stringify(dtTestResult, null, 2))
               : null,
 
+            dingtalkRelay.hooked
+              ? h(
+                  "div",
+                  { className: "dxb-notice dxb-notice--ok" },
+                  "✓ 已启用 DSH-IM 回调协同转发" +
+                    (dingtalkRelay.forwardedCount > 0 ? ("（本次已协同转发 " + String(dingtalkRelay.forwardedCount) + " 次点击）") : "") +
+                    "：与 DSH 钉钉机器人共用同一个 AppKey 时，无论钉钉网关将按钮回调分发到哪条连接，都会在首次点击立即生效，不再需要多次点击。"
+                )
+              : null,
+
             h(
               "div",
               { className: "dxb-notice dxb-notice--warn" },
-              "多主机提示：钉钉 Stream 对同一个 AppKey (clientId) 会轮询分发回调。如果多台电脑同时开启钉钉审批，请每台电脑使用各自独立的钉钉机器人 AppKey（但卡片模板 cardTemplateId 可以全员共用）。"
+              "多主机提示：钉钉 Stream 对同一个 AppKey (clientId) 会轮询分发回调。本机与 DSH-IM 共用已通过内置协同转发解决；如果多台不同电脑同时开启钉钉审批，请每台电脑使用各自独立的钉钉机器人 AppKey（卡片模板 cardTemplateId 可以全员共用）。"
             )
           )
         );
@@ -2080,7 +2275,7 @@ window.__ModuleLoader__.load({
             h(
               "ol",
               { className: "dxb-steps" },
-              h("li", null, "在本面板「概览与会话」的会话列表点击「解除挂载」或「全部解除挂载」（不断开 SSH 连接）。"),
+              h("li", null, "在本面板「概览与状态」的会话列表点击「解除挂载」或「全部解除挂载」（不断开 SSH 连接）。"),
               h("li", null, "在 Xshell 标签页直接断开 SSH（输入 exit / 按 Ctrl+D / 点工具栏「断开」），脚本检测到断连会自动退出；或在菜单点「工具(T) → 脚本(S) → 取消(C)」。"),
               h("li", null, "可选：在 Xshell 快速命令栏再添加一个「解除全部挂载」按钮（操作类型选「启动应用程序」，程序填 wscript.exe，参数填下方静默脚本路径），即使标签页正在跑脚本也能一键全部停止。")
             ),
@@ -2196,7 +2391,13 @@ window.__ModuleLoader__.load({
             var isActive = activeTab === tab.id;
             var dotClass = "";
             if (tab.id === "overview") dotClass = bridge.alive ? "dxb-tab__dot dxb-tab__dot--ok" : "dxb-tab__dot";
-            if (tab.id === "ai-review") dotClass = form.enabled ? "dxb-tab__dot dxb-tab__dot--ok" : "dxb-tab__dot";
+            if (tab.id === "ai-review") {
+              dotClass = form.reviewMode === "full"
+                ? "dxb-tab__dot dxb-tab__dot--danger"
+                : form.reviewMode === "ai"
+                  ? "dxb-tab__dot dxb-tab__dot--ok"
+                  : "dxb-tab__dot";
+            }
             if (tab.id === "dingtalk") dotClass = dtConnected ? "dxb-tab__dot dxb-tab__dot--ok" : (dtForm.enabled ? "dxb-tab__dot dxb-tab__dot--warn" : "dxb-tab__dot");
             return h(
               "button",

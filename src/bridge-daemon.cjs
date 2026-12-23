@@ -8,7 +8,7 @@ const { stripAnsi, createNonce, buildWrappedCommand, extractSentinelOutput } = r
 const { classifyCommand } = require('./policy-engine.cjs');
 const { createDualChannelApprover } = require('./approval.cjs');
 const { createDingTalkApprovalManager } = require('./dingtalk-approval.cjs');
-const { createAiReviewer } = require('./ai-review.cjs');
+const { createAiReviewer, formatApprovalReason } = require('./ai-review.cjs');
 const {
   getRuntimeDir,
   getRuntimeFile,
@@ -466,10 +466,13 @@ function createBridgeServer(options = {}) {
     const policy = classifyCommand(command, policyOptions);
     let approvalStatus = policy.risk === 'READ_ONLY' ? 'AUTO_ALLOWED_READONLY' : 'AUTO_ALLOWED_LOW_RISK';
     let aiReview = null;
+    const aiStatus = aiReviewer.getStatus();
+    const effectiveReviewMode = aiStatus.reviewMode || (aiStatus.enabled ? 'ai' : 'manual');
 
-    if (policy.decision !== 'AUTO_ALLOW') {
-      const aiStatus = aiReviewer.getStatus();
-      if (aiStatus.enabled && aiStatus.configured) {
+    if (effectiveReviewMode === 'full') {
+      approvalStatus = 'FULL_PERMISSION_BYPASS';
+    } else if (policy.decision !== 'AUTO_ALLOW') {
+      if (effectiveReviewMode === 'ai' && aiStatus.configured) {
         aiReview = await aiReviewer.review({
           sessionLabel: makeSessionLabel(session),
           reason: policy.reason,
@@ -482,9 +485,13 @@ function createBridgeServer(options = {}) {
         }
       }
       if (approvalStatus !== 'AI_REVIEW_ALLOWED') {
+        const approvalReason = formatApprovalReason({
+          policyReason: policy.reason,
+          aiReview,
+        });
         const approval = await approvalFn({
           sessionLabel: makeSessionLabel(session),
-          reason: policy.reason,
+          reason: approvalReason,
           command,
           timeoutSeconds: 60,
         });
@@ -791,11 +798,14 @@ function createBridgeServer(options = {}) {
     let approvalStatus = 'HUMAN_TTY_DIRECT';
     let aiReview = null;
     if (source !== 'human-tty') {
-      if (isSafeAgentKey) {
+      const aiStatus = aiReviewer.getStatus();
+      const effectiveReviewMode = aiStatus.reviewMode || (aiStatus.enabled ? 'ai' : 'manual');
+      if (effectiveReviewMode === 'full') {
+        approvalStatus = 'FULL_PERMISSION_BYPASS';
+      } else if (isSafeAgentKey) {
         approvalStatus = 'AUTO_ALLOWED_SAFE_KEY';
       } else {
-        const aiStatus = aiReviewer.getStatus();
-        if (aiStatus.enabled && aiStatus.configured) {
+        if (effectiveReviewMode === 'ai' && aiStatus.configured) {
           aiReview = await aiReviewer.review({
             sessionLabel: makeSessionLabel(session),
             reason: 'AGENT_RAW_KEYSTROKE_INJECTION',
@@ -807,9 +817,13 @@ function createBridgeServer(options = {}) {
           }
         }
         if (approvalStatus !== 'AI_REVIEW_ALLOWED') {
+          const approvalReason = formatApprovalReason({
+            policyReason: 'AGENT_RAW_KEYSTROKE_INJECTION',
+            aiReview,
+          });
           const approval = await approvalFn({
             sessionLabel: makeSessionLabel(session),
-            reason: 'AGENT_RAW_KEYSTROKE_INJECTION',
+            reason: approvalReason,
             command: displayDesc,
             timeoutSeconds: 60,
           });
@@ -906,6 +920,15 @@ function createBridgeServer(options = {}) {
       return;
     }
 
+    if (req.method === 'POST' && pathname === '/api/dingtalk/callback') {
+      const body = await readJsonBody(req);
+      const outcome = typeof dingtalkManager.handleExternalCallback === 'function'
+        ? dingtalkManager.handleExternalCallback(String(body.topic || ''), body.payload)
+        : { handled: false, reason: 'UNSUPPORTED' };
+      sendJson(res, 200, { ok: true, outcome });
+      return;
+    }
+
     if (req.method === 'POST' && pathname === '/api/dingtalk/bind/start') {
       const body = await readJsonBody(req);
       const bind = await dingtalkManager.startBindCapture({
@@ -948,7 +971,7 @@ function createBridgeServer(options = {}) {
       const body = await readJsonBody(req);
       const result = await approvalFn({
         sessionLabel: String(body.sessionLabel || '测试预览 | 钉钉+本机双通道审批'),
-        reason: String(body.reason || 'PREVIEW_DINGTALK_APPROVAL（不会执行任何远端命令）'),
+        reason: String(body.reason || '重启 Nginx 服务会导致短暂连接中断，需人工确认后执行（审批预览，不会执行任何远端命令）。'),
         command: String(body.command || 'systemctl restart nginx'),
         timeoutSeconds: Number(body.timeoutSeconds) || 60,
       });

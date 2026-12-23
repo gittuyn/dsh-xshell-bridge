@@ -42,12 +42,17 @@ async function cmdStatus() {
   }
   const ai = healthRes.data?.aiReview;
   if (ai) {
-    const aiState = !ai.enabled
-      ? 'DISABLED'
-      : !ai.configured
-        ? 'INCOMPLETE_CONFIG'
-        : ai.mode === 'session' ? 'ENABLED (DSH 会话模型)' : `ENABLED (${ai.model} @ ${ai.provider || ai.endpoint})`;
-    console.log(`AI Review: ${aiState} | config=${ai.configPath}`);
+    const rMode = ai.reviewMode || (ai.enabled ? 'ai' : 'manual');
+    const aiState = rMode === 'full'
+      ? 'FULL_PERMISSION (完全权限 · 免审查直接执行)'
+      : rMode === 'manual'
+        ? 'MANUAL (手动审查 · 高危命令直接人工确认)'
+        : !ai.configured
+          ? 'AI_REVIEW_INCOMPLETE_CONFIG'
+          : ai.mode === 'session'
+            ? 'AI_REVIEW (DSH 会话模型)'
+            : `AI_REVIEW (${ai.model} @ ${ai.provider || ai.endpoint})`;
+    console.log(`Review Mode: ${aiState} | config=${ai.configPath}`);
   }
   if (sessions.length === 0) {
     console.log('Sessions: (none) - 请在已登录的 Xshell 8 标签页运行 xshell\\dsh-xshell-agent.js');
@@ -168,7 +173,7 @@ async function cmdTestDingTalk(commandParts = [], flags = []) {
     '/api/approval/test',
     {
       sessionLabel: '测试预览 | prod-web-01 (Bastion SSH)',
-      reason: 'PREVIEW_DINGTALK_APPROVAL（不会执行任何远端命令）',
+      reason: '重启 Nginx 服务会导致短暂连接中断，需人工确认后执行（审批预览，不会执行任何远端命令）。',
       command,
       timeoutSeconds: 90,
     },

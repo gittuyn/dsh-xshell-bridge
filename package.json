@@ -1,6 +1,6 @@
 {
   "name": "dsh-xshell-bridge",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "description": "Compliant Windows Xshell 8 SSH & bastion bridge for DeepSeek Harness (DSH) — native tools, AI safety review, Windows/DingTalk dual-channel approvals, and standalone MCP server.",
   "license": "MIT",
   "type": "module",

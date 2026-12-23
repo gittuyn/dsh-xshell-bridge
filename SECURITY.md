@@ -22,8 +22,8 @@
 4. **Command Policy, AI Review, and Data Scope**
    - High-risk/destructive operations require approval (default `high-risk-only` mode; optional `strict-readonly` mode via `policy-overrides.json`).
    - When multiple Xshell tabs are mounted, omitting `sessionId` fails closed with `AMBIGUOUS_SESSION`.
-   - **AI Safety Review (`ai-review.json`)**: Disabled unless explicitly enabled. When enabled, each review is a standalone prompt (no chat history, no tools) sending the session label, risk reason, and pending command to your chosen model (`session`, `fixed`, or local `ollama`). Any error, timeout, truncation, or unparseable output fails closed to human approval.
-   - **DingTalk Remote Approval (`dingtalk-approval.json`)**: Disabled unless explicitly enabled. Uses DingTalk official HTTPS/Stream endpoints (`https://api.dingtalk.com`), accepts decisions only from `allowedUserIds`, and never reads DSH's `.credentials.yaml`. Local secrets remain strictly in `%LOCALAPPDATA%\dsh-xshell-bridge\dingtalk-approval.json` (`0600`).
+   - **Review Modes & AI Safety Review (`ai-review.json`)**: Supports `manual` (default — human approval for flagged operations), `ai` (opt-in standalone review prompt with no chat history or tools, failing closed to human approval on any error/timeout/truncation), and `full` (opt-in direct execution for trusted dev/test hosts while preserving multi-session `AMBIGUOUS_SESSION` isolation).
+   - **DingTalk Remote Approval (`dingtalk-approval.json`)**: Disabled unless explicitly enabled. Uses DingTalk official HTTPS/Stream endpoints (`https://api.dingtalk.com`), accepts decisions only from `allowedUserIds`, optionally relays matching `dsh-appr-*` callbacks received by DSH-IM's local `DWClient` over authenticated loopback `POST /api/dingtalk/callback`, and never reads DSH's `.credentials.yaml`. Local secrets remain strictly in `%LOCALAPPDATA%\dsh-xshell-bridge\dingtalk-approval.json` (`0600`).
 
 ## Reporting a Vulnerability
 

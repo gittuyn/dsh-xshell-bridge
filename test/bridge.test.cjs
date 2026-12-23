@@ -25,6 +25,8 @@ const {
   normalizeDecision,
   loadAiReviewConfig,
   createAiReviewer,
+  formatApprovalReason,
+  humanizePolicyReason,
 } = require('../src/ai-review.cjs');
 const {
   parseScsContent,
@@ -1497,4 +1499,240 @@ test('POST /api/sessions/detach-all detaches all active sessions and sends STOP 
   } finally {
     await bridge.stop();
   }
+});
+
+test('AI escalate passes AI brief judgment reason to approval channel, and full permission mode bypasses review', async () => {
+  const runtimeDir = makeTempRuntimeDir();
+  const logFile = path.join(runtimeDir, 'logs', 'mock-modes-session.log');
+  fs.mkdirSync(path.dirname(logFile), { recursive: true });
+  fs.writeFileSync(logFile, '', 'utf8');
+
+  const approvalCalls = [];
+  let reviewCalls = 0;
+  let currentReviewMode = 'ai';
+  let reviewResult = { decision: 'escalate', status: 'OK', reason: '重启 Nginx 会导致服务短暂中断，需人工确认。' };
+
+  const aiReviewer = {
+    getStatus: () => ({
+      reviewMode: currentReviewMode,
+      enabled: currentReviewMode === 'ai',
+      configured: currentReviewMode === 'ai',
+      mode: 'fixed',
+      model: 'mock',
+      timeoutMs: 1000,
+      configPath: 'mock',
+    }),
+    reloadConfig: () => {},
+    review: async () => {
+      reviewCalls += 1;
+      return reviewResult;
+    },
+  };
+
+  const bridge = createBridgeServer({
+    runtimeDir,
+    port: 0,
+    writeRuntimeFile: false,
+    approvalFn: async (req) => {
+      approvalCalls.push(req);
+      return { approved: true, status: 'APPROVED' };
+    },
+    aiReviewer,
+  });
+
+  const info = await bridge.start();
+  const poller = startMockXshellPoller({
+    info,
+    sessionId: 'xsh-modes-01',
+    generation: 'gen-modes',
+    identity: {
+      remoteAddress: '203.0.113.14',
+      remotePort: '60022',
+      sessionName: 'prod-web-02',
+      path: '',
+      tabText: 'prod-web-02',
+    },
+    logFilePath: logFile,
+    loggingActive: true,
+    onSend: (payload) => simulateLinuxExecution(payload),
+  });
+
+  try {
+    await poller.start();
+    const mcp = createMcpHandler({ runtimeInfo: info });
+
+    // 1. AI mode escalate -> approval reason MUST be the AI's brief Chinese explanation, not raw policy code
+    const rAi = await mcp.callTool('xshell_exec', { command: 'systemctl restart nginx' });
+    assert.equal(rAi.ok, true);
+    assert.equal(reviewCalls, 1);
+    assert.equal(approvalCalls.length, 1);
+    assert.equal(approvalCalls[0].reason, '重启 Nginx 会导致服务短暂中断，需人工确认。');
+
+    // 2. Manual mode -> skips AI review, passes humanized Chinese policy reason directly to human approval
+    currentReviewMode = 'manual';
+    const rManual = await mcp.callTool('xshell_exec', { command: 'systemctl restart nginx' });
+    assert.equal(rManual.ok, true);
+    assert.equal(reviewCalls, 1, 'manual mode must NOT invoke AI reviewer');
+    assert.equal(approvalCalls.length, 2);
+    assert.ok(approvalCalls[1].reason.includes('systemctl restart'), `Expected Chinese reason, got: ${approvalCalls[1].reason}`);
+
+    // 3. Full permission mode -> bypasses BOTH AI review and human approval for high-risk exec AND raw send_keys
+    currentReviewMode = 'full';
+    const rFullExec = await mcp.callTool('xshell_exec', { command: 'rm -rf /tmp/test-bypass' });
+    assert.equal(rFullExec.ok, true);
+    assert.equal(rFullExec.payload.approvalStatus, 'FULL_PERMISSION_BYPASS');
+    assert.equal(reviewCalls, 1, 'full mode must NOT invoke AI reviewer');
+    assert.equal(approvalCalls.length, 2, 'full mode must NOT invoke human approval');
+
+    const rFullKeys = await mcp.callTool('xshell_send_keys', { keys: 'y\r' });
+    assert.equal(rFullKeys.ok, true);
+    assert.equal(rFullKeys.payload.approvalStatus, 'FULL_PERMISSION_BYPASS');
+    assert.equal(approvalCalls.length, 2, 'full mode must bypass send_keys approval too');
+  } finally {
+    poller.stop();
+    await bridge.stop();
+  }
+});
+
+test('DingTalk concurrent connectStream mutex avoids duplicate sockets and external relay resolves on first click', async () => {
+  let wsOpenCount = 0;
+  class DelayedWs {
+    constructor() {
+      wsOpenCount += 1;
+      this.readyState = 0;
+      this.listeners = new Map();
+      setTimeout(() => {
+        this.readyState = 1;
+        for (const fn of (this.listeners.get('open') || [])) fn();
+      }, 25);
+    }
+    addEventListener(type, fn) {
+      if (!this.listeners.has(type)) this.listeners.set(type, []);
+      this.listeners.get(type).push(fn);
+    }
+    send() {}
+    close() {
+      this.readyState = 3;
+    }
+  }
+
+  let deliveredOutTrackId = null;
+  const dt = createDingTalkApprovalManager({
+    config: {
+      enabled: true,
+      deliveryMode: 'card',
+      clientId: 'ding-shared',
+      clientSecret: 'sec-shared',
+      cardTemplateId: 'tpl-scroll3',
+      robotCode: 'ding-shared',
+      targetType: 'user',
+      userId: 'staff-1',
+      openConversationId: '',
+      allowedUserIds: ['staff-1'],
+      localPopup: false,
+      timeoutSeconds: 30,
+      apiBase: 'https://api.dingtalk.com',
+    },
+    WebSocketCtor: DelayedWs,
+    fetchFn: async (url, init) => {
+      if (url.endsWith('/oauth2/accessToken')) return { ok: true, status: 200, json: async () => ({ accessToken: 'tok', expireIn: 7200 }) };
+      if (url.endsWith('/gateway/connections/open')) {
+        await new Promise((r) => setTimeout(r, 15));
+        return { ok: true, status: 200, json: async () => ({ endpoint: 'wss://mock/ws', ticket: 't1' }) };
+      }
+      if (url.endsWith('/createAndDeliver')) {
+        deliveredOutTrackId = JSON.parse(init.body).outTrackId;
+        return { ok: true, status: 200, json: async () => ({ result: true }) };
+      }
+      return { ok: true, status: 200, json: async () => ({}) };
+    },
+  });
+
+  const runtimeDir = makeTempRuntimeDir();
+  const bridge = createBridgeServer({ runtimeDir, port: 0, writeRuntimeFile: false, dingtalkManager: dt });
+  const info = await bridge.start();
+
+  try {
+    const results = await Promise.all([dt.connectStream(), dt.connectStream(), dt.connectStream()]);
+    assert.deepEqual(results, [true, true, true]);
+    assert.equal(wsOpenCount, 1, 'Concurrent connectStream calls must coalesce to a single WebSocket');
+
+    const pendingPromise = dt.requestDingTalkApproval({
+      approvalId: 'dsh-appr-relay01',
+      sessionLabel: 'prod-1',
+      reason: '重启服务需确认',
+      command: '\x1b[31m\n\nsystemctl restart nginx\n\x1b[0m',
+      timeoutSeconds: 30,
+    });
+    await new Promise((r) => setTimeout(r, 30));
+    assert.equal(deliveredOutTrackId, 'dsh-appr-relay01');
+
+    const unauthRes = await requestBridge(info, 'POST', '/api/dingtalk/callback', {
+      topic: CARD_CALLBACK_TOPIC,
+      payload: {
+        outTrackId: 'dsh-appr-relay01',
+        userId: 'intruder',
+        content: JSON.stringify({ cardPrivateData: { params: { action: 'approve', approvalId: 'dsh-appr-relay01' } } }),
+      },
+    });
+    assert.equal(unauthRes.status, 200);
+    assert.equal(unauthRes.data.outcome.handled, false);
+    assert.equal(unauthRes.data.outcome.reason, 'UNAUTHORIZED');
+
+    const okRes = await requestBridge(info, 'POST', '/api/dingtalk/callback', {
+      topic: CARD_CALLBACK_TOPIC,
+      payload: {
+        outTrackId: 'dsh-appr-relay01',
+        userId: 'staff-1',
+        content: JSON.stringify({ cardPrivateData: { params: { action: 'approve', approvalId: 'dsh-appr-relay01' } } }),
+      },
+    });
+    assert.equal(okRes.status, 200);
+    assert.equal(okRes.data.outcome.handled, true);
+    assert.equal(okRes.data.outcome.decision, 'APPROVED');
+
+    const finalRes = await pendingPromise;
+    assert.equal(finalRes.ok, true);
+    assert.equal(finalRes.result.approved, true);
+    assert.equal(finalRes.result.callbackSource, 'dsh-im-relay');
+  } finally {
+    await bridge.stop();
+  }
+});
+
+test('formatCommandForCard strips ANSI/BOM and scroll3 template binds commandHeight without top blank gap', () => {
+  assert.equal(formatCommandForCard('\uFEFF\x1b[32m\n\n  echo hi  \n\x1b[0m\n'), '  echo hi');
+  assert.ok(humanizePolicyReason('HIGH_RISK_COMMAND:rm').includes('高危命令'));
+  assert.equal(
+    formatApprovalReason({
+      policyReason: 'SYSTEMCTL_WRITE_OR_UNKNOWN:restart',
+      aiReview: { status: 'OK', decision: 'escalate', reason: '重启 nginx 会短暂中断线上流量，需人工确认。' },
+    }),
+    '重启 nginx 会短暂中断线上流量，需人工确认。'
+  );
+
+  const tpl = JSON.parse(
+    fs.readFileSync(path.join(__dirname, '..', 'templates', 'dingtalk-card-template-scroll3.json'), 'utf8')
+  );
+  const findById = (n, id) => {
+    if (!n) return null;
+    if (n.id === id) return n;
+    for (const c of (n.children || [])) {
+      const r = findById(c, id);
+      if (r) return r;
+    }
+    return null;
+  };
+  const root = tpl.schema.componentsTree[0];
+  const scroller = findById(root, 'node_appr_command_scroller');
+  const cmdNode = findById(root, 'node_appr_command');
+  const reasonNode = findById(root, 'node_appr_reason_val');
+
+  assert.equal(scroller.props.scrollAreaHeight.valueType, 'variable');
+  assert.equal(scroller.props.scrollAreaHeight.variable, 'commandHeight');
+  assert.equal(scroller.props.containerHeight.valueType, 'adaptive');
+  assert.equal(scroller.props.containerHeight.value, 0);
+  assert.equal(scroller.props.margin, 0);
+  assert.equal(cmdNode.props.margin, 0);
+  assert.ok(reasonNode.props.maxLine.value >= 4);
 });

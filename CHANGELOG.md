@@ -2,6 +2,15 @@
 
 All notable changes to `dsh-xshell-bridge` will be documented in this file.
 
+## [1.2.0] - 2026-12-23
+
+### Added
+- **Three Security Review Modes (`reviewMode`)**: switch seamlessly in the DSH plugin panel between **AI Auto Review (`ai`)**, **Manual Review (`manual`)**, and **Full Permission (`full`)** (direct execution with multi-session guard retained), hot-reloaded without restarting Bridge.
+- **Human-Readable AI Judgment Reason**: escalated approvals now display the AI reviewer's concise Chinese risk explanation (or humanized policy explanation in manual/fallback mode) in both DingTalk cards and Windows approval popups instead of raw policy codes.
+- **DSH-IM DingTalk Callback Relay (`DWClient` non-destructive hook + `POST /api/dingtalk/callback`)**: eliminates multi-click retries when sharing the same DingTalk AppKey with DSH-IM, combined with a concurrent `connectStream` mutex and WebSocket activity watchdog.
+- **Improved DSH AI Review Host**: sends schema-compliant DSH `UserMessage` payloads, automatically retries once without explicit `reasoningEffort` if a provider rejects it, and falls back to DSH's default model (`agentDefaultModel`) when invoked from external MCP clients in `session` mode.
+- **DingTalk Card Template Layout & Editor Shortcuts**: updated `templates/dingtalk-card-template-scroll3.json` (`containerHeight=0`, `scrollAreaHeight` bound to `commandHeight`, `maxHeight=72`, zero margin, 4-line reason) to remove top blank padding in the command scroll box, plus direct template editor links in the panel and `DINGTALK_APPROVAL.md`.
+
 ## [1.1.0] - 2026-12-19
 
 ### Added

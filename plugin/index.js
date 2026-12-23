@@ -2,10 +2,10 @@ import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
 import os from 'node:os';
-import { randomBytes } from 'node:crypto';
+import { randomBytes, randomUUID } from 'node:crypto';
 import { execFile } from 'node:child_process';
 import { createRequire } from 'node:module';
-import { fileURLToPath } from 'node:url';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
@@ -420,6 +420,7 @@ function buildDingTalkWritePayload(input, runtimeDir) {
 function readAiReviewRawConfig(runtimeDir) {
   const configPath = aiReviewMod.getAiReviewConfigPath(runtimeDir);
   const defaults = {
+    reviewMode: 'manual',
     enabled: false,
     mode: 'session',
     provider: '',
@@ -440,11 +441,13 @@ function readAiReviewRawConfig(runtimeDir) {
   try {
     const raw = JSON.parse(fs.readFileSync(configPath, 'utf8').replace(/^\uFEFF/, ''));
     if (!raw || typeof raw !== 'object') return defaults;
+    const reviewMode = aiReviewMod.normalizeReviewMode(raw.reviewMode, raw.enabled);
     const mode = raw.mode === undefined ? 'ollama' : String(raw.mode);
     return {
       ...defaults,
       exists: true,
-      enabled: raw.enabled === true,
+      reviewMode,
+      enabled: reviewMode === 'ai',
       mode: ['session', 'fixed', 'ollama'].includes(mode) ? mode : 'ollama',
       provider: typeof raw.provider === 'string' ? raw.provider : '',
       model: typeof raw.model === 'string' ? raw.model : (mode === 'ollama' ? aiReviewMod.DEFAULT_MODEL : ''),
@@ -462,13 +465,15 @@ function readAiReviewRawConfig(runtimeDir) {
 }
 
 function buildAiReviewWritePayload(input) {
+  const reviewMode = aiReviewMod.normalizeReviewMode(input.reviewMode, input.enabled);
   const mode = ['session', 'fixed', 'ollama'].includes(String(input.mode)) ? String(input.mode) : 'session';
-  const enabled = Boolean(input.enabled);
+  const enabled = reviewMode === 'ai';
   const timeoutMs = Math.max(5000, Math.min(300000, Number(input.timeoutMs) || 60000));
   const maxTokens = Math.max(32, Math.min(8192, Number(input.maxTokens) || (mode === 'ollama' ? 200 : 2048)));
   const temperature = Number.isFinite(Number(input.temperature)) ? Math.max(0, Math.min(2, Number(input.temperature))) : 0;
 
   const out = {
+    reviewMode,
     enabled,
     mode,
     timeoutMs,
@@ -483,8 +488,8 @@ function buildAiReviewWritePayload(input) {
     if (enabled && (!provider || !model)) {
       throw new Error('指定模型（fixed）模式下必须选择模型（provider 和 model）');
     }
-    out.provider = provider;
-    out.model = model;
+    if (provider) out.provider = provider;
+    if (model) out.model = model;
     if (reasoningEffort) {
       out.reasoningEffort = reasoningEffort;
     }
@@ -505,6 +510,81 @@ function buildAiReviewWritePayload(input) {
   }
 
   return out;
+}
+
+const DWCLIENT_RELAY_SYM = Symbol.for('dsh-xshell-bridge.dwclient-relay.v1');
+
+function attachDwClientRelay(DWClient, listener) {
+  if (!DWClient || typeof DWClient.prototype?.onCallback !== 'function' || typeof listener !== 'function') {
+    return () => {};
+  }
+  const proto = DWClient.prototype;
+  if (!proto[DWCLIENT_RELAY_SYM]) {
+    const origOnCallback = proto.onCallback;
+    const listeners = new Set();
+    proto[DWCLIENT_RELAY_SYM] = { listeners, origOnCallback };
+    proto.onCallback = function dshXshellRelayedOnCallback(message) {
+      const ret = origOnCallback.call(this, message);
+      for (const fn of [...listeners]) {
+        try {
+          fn(message, this);
+        } catch {
+          // isolate relay listener failures from host DWClient
+        }
+      }
+      return ret;
+    };
+  }
+  proto[DWCLIENT_RELAY_SYM].listeners.add(listener);
+  return () => {
+    try {
+      proto[DWCLIENT_RELAY_SYM]?.listeners?.delete(listener);
+    } catch {
+      // ignore
+    }
+  };
+}
+
+async function resolveDshDingTalkStreamModule() {
+  try {
+    const mod = await import('dingtalk-stream');
+    if (mod?.DWClient) return mod;
+  } catch {
+    // fallback to known DSH profile node_modules locations
+  }
+  const realHome = getRealUserHome();
+  const candidates = [
+    path.join(process.cwd(), 'node_modules', 'dingtalk-stream', 'dist', 'index.mjs'),
+    process.env.DSH_HOME ? path.join(process.env.DSH_HOME, 'profiles', 'desktop', 'node_modules', 'dingtalk-stream', 'dist', 'index.mjs') : '',
+    path.join(realHome, '.dsh', 'profiles', 'desktop', 'node_modules', 'dingtalk-stream', 'dist', 'index.mjs'),
+    path.join(os.homedir(), '.dsh', 'profiles', 'desktop', 'node_modules', 'dingtalk-stream', 'dist', 'index.mjs'),
+  ].filter(Boolean);
+  for (const fp of candidates) {
+    try {
+      if (!fs.existsSync(fp)) continue;
+      const mod = await import(pathToFileURL(fp).href);
+      if (mod?.DWClient) return mod;
+    } catch {
+      // try next candidate
+    }
+  }
+  return null;
+}
+
+function shouldRelayDingTalkCallback(topic, payload) {
+  if (topic === dingtalkMod.CARD_CALLBACK_TOPIC) {
+    const parsed = dingtalkMod.parseCallbackAction(payload);
+    return (
+      String(parsed.approvalId || '').startsWith('dsh-appr-') ||
+      String(parsed.outTrackId || '').startsWith('dsh-appr-')
+    );
+  }
+  if (topic === dingtalkMod.BOT_MESSAGE_TOPIC) {
+    const textContent = String(payload?.text?.content || '').trim();
+    const parsed = dingtalkMod.parseTextReplyAction(textContent);
+    return Boolean(parsed && parsed.decision);
+  }
+  return false;
 }
 
 function sendJson(res, status, obj) {
@@ -629,33 +709,135 @@ export function apply(ctx) {
     pid: process.pid,
   };
 
+  // Relay DingTalk card/bot callbacks received by DSH-IM's DWClient (when sharing the same AppKey)
+  // straight to local bridge-daemon so clicks ALWAYS succeed on the very first click.
+  const dingtalkRelayState = {
+    hooked: false,
+    forwardedCount: 0,
+    lastForwardedAt: null,
+  };
+  let disposeRelay = null;
+  let relayDisposed = false;
+  resolveDshDingTalkStreamModule()
+    .then((mod) => {
+      if (relayDisposed || !mod?.DWClient) return;
+      disposeRelay = attachDwClientRelay(mod.DWClient, (message) => {
+        const topic = String(message?.headers?.topic || '');
+        if (topic !== dingtalkMod.CARD_CALLBACK_TOPIC && topic !== dingtalkMod.BOT_MESSAGE_TOPIC) return;
+        let payload = message?.data;
+        if (typeof payload === 'string') {
+          try {
+            payload = JSON.parse(payload);
+          } catch {
+            return;
+          }
+        }
+        if (!payload || typeof payload !== 'object') return;
+        if (!shouldRelayDingTalkCallback(topic, payload)) return;
+        const bridgeInfo = runtimeMod.readRuntimeInfo(runtimeDir);
+        if (!bridgeInfo) return;
+        dingtalkRelayState.forwardedCount += 1;
+        dingtalkRelayState.lastForwardedAt = Date.now();
+        runtimeMod.requestBridge(bridgeInfo, 'POST', '/api/dingtalk/callback', { topic, payload }, 5000).catch(() => {});
+      });
+      dingtalkRelayState.hooked = true;
+    })
+    .catch(() => {});
+
+  const cleanupRelay = () => {
+    relayDisposed = true;
+    dingtalkRelayState.hooked = false;
+    if (typeof disposeRelay === 'function') {
+      try { disposeRelay(); } catch { /* ignore */ }
+      disposeRelay = null;
+    }
+  };
+  if (typeof ctx?.effect === 'function') {
+    ctx.effect(() => cleanupRelay, 'dsh-xshell-bridge: dingtalk-stream relay');
+  } else if (typeof ctx?.on === 'function') {
+    ctx.on('dispose', cleanupRelay);
+  }
+
+  // Helper: extract { provider, model } from a DSH agent/session or DSH default model service
+  function extractRouteFromConfig(cfg) {
+    if (!cfg || typeof cfg !== 'object') return null;
+    const provider = typeof cfg.provider === 'string' ? cfg.provider.trim() : '';
+    const model = typeof cfg.model === 'string' ? cfg.model.trim() : '';
+    if (!provider || !model) return null;
+    return { provider, model };
+  }
+
+  function extractRouteFromAgent(agent) {
+    if (!agent || typeof agent !== 'object') return null;
+    try {
+      const rh = agent.session?.requestHeader;
+      const header = typeof rh === 'function' ? rh.call(agent.session) : rh;
+      const fromHeader = extractRouteFromConfig(header?.config ?? header);
+      if (fromHeader) return fromHeader;
+    } catch {
+      // ignore
+    }
+    return (
+      extractRouteFromConfig(agent.options) ||
+      extractRouteFromConfig(agent.config) ||
+      extractRouteFromConfig(agent.session?.config) ||
+      null
+    );
+  }
+
+  function resolveDefaultDshRoute() {
+    if (typeof ctx?.get !== 'function') return null;
+    try {
+      const defModel = ctx.get('agentDefaultModel');
+      if (defModel && typeof defModel.currentSelection === 'function') {
+        const picked = extractRouteFromConfig(defModel.currentSelection());
+        if (picked) return picked;
+      }
+    } catch {
+      // ignore
+    }
+    try {
+      const settings = ctx.get('settings');
+      if (settings && typeof settings.get === 'function') {
+        const picked = extractRouteFromConfig(settings.get('agent-default-model'));
+        if (picked) return picked;
+      }
+    } catch {
+      // ignore
+    }
+    return null;
+  }
+
   // Track in-flight xshell_exec / xshell_send_keys calls for session-mode AI review
   const activeToolCalls = new Set();
+  const handleToolsExecute = async (exec, next) => {
+    const match = /(?:^|__|[:/])xshell_(exec|send_keys)$/.exec(String(exec?.name || ''));
+    if (!match || !exec?.agent) return next();
+    const args = exec.arguments || exec.args || exec.input || {};
+    const route = extractRouteFromAgent(exec.agent);
+    const call = {
+      target: String(args.sessionId || '').trim() || 'active',
+      kind: match[1],
+      signal: exec.signal,
+      command: match[1] === 'exec'
+        ? String(args.command ?? '')
+        : args.specialKey
+          ? `[SPECIAL KEY: ${args.specialKey}]`
+          : String(args.keys ?? ''),
+      provider: route?.provider,
+      model: route?.model,
+    };
+    activeToolCalls.add(call);
+    try {
+      return await next();
+    } finally {
+      activeToolCalls.delete(call);
+    }
+  };
+  let rootToolsHooked = false;
   if (typeof ctx?.on === 'function') {
-    ctx.on('tools/execute', async (exec, next) => {
-      const match = /^(?:mcp__(?:xshell|xshell-bastion|xshell-bridge)__)?xshell_(exec|send_keys)$/.exec(String(exec?.name || ''));
-      if (!match || !exec?.agent) return next();
-      const args = exec.arguments || {};
-      const route = exec.agent.session?.requestHeader?.()?.config ?? exec.agent.options;
-      const call = {
-        target: String(args.sessionId || '').trim() || 'active',
-        kind: match[1],
-        signal: exec.signal,
-        command: match[1] === 'exec'
-          ? String(args.command ?? '')
-          : args.specialKey
-            ? `[SPECIAL KEY: ${args.specialKey}]`
-            : String(args.keys ?? ''),
-        provider: route?.provider,
-        model: route?.model,
-      };
-      activeToolCalls.add(call);
-      try {
-        return await next();
-      } finally {
-        activeToolCalls.delete(call);
-      }
-    });
+    ctx.on('tools/execute', handleToolsExecute);
+    rootToolsHooked = true;
   }
 
   // 1. Native DSH tool registration (zero manual cordis.patch.yml editing required)
@@ -663,6 +845,10 @@ export function apply(ctx) {
     ctx.inject(['tools'], (scoped) => {
       if (typeof scoped?.tools?.register !== 'function') return;
       const disposers = [];
+      if (!rootToolsHooked && typeof scoped.on === 'function') {
+        const stopHook = scoped.on('tools/execute', handleToolsExecute);
+        if (typeof stopHook === 'function') disposers.push(stopHook);
+      }
       for (const toolDef of mcpMod.TOOLS) {
         try {
           const dispose = scoped.tools.register({
@@ -733,31 +919,40 @@ export function apply(ctx) {
             const signals = [controller.signal, shutdown.signal, AbortSignal.timeout(300000)];
             if (input.mode === 'session') {
               const matches = [...activeToolCalls].filter(
-                (c) => c.kind === input.kind && c.target === input.target && c.command === input.command
+                (c) =>
+                  c.kind === input.kind &&
+                  c.command === input.command &&
+                  (!input.target || c.target === input.target || c.target === 'active' || input.target === 'active')
               );
-              if (matches.length !== 1 || matches[0].used) {
-                res.writeHead(409).end();
+              if (matches.length > 1 || (matches.length === 1 && matches[0].used)) {
+                res.writeHead(409, { 'content-type': 'application/json; charset=utf-8' });
+                res.end(JSON.stringify({ error: 'DSH_SESSION_NOT_UNIQUE' }));
                 return;
               }
-              const call = matches[0];
-              call.used = true;
-              provider = call.provider;
-              model = call.model;
-              if (call.signal) signals.push(call.signal);
+              if (matches.length === 1 && matches[0].provider && matches[0].model) {
+                const call = matches[0];
+                call.used = true;
+                provider = call.provider;
+                model = call.model;
+                if (call.signal) signals.push(call.signal);
+              } else {
+                // External MCP client (e.g. Antigravity) or panel test: fall back to DSH's currently selected default model
+                const fallbackRoute = resolveDefaultDshRoute();
+                if (!fallbackRoute) {
+                  res.writeHead(409, { 'content-type': 'application/json; charset=utf-8' });
+                  res.end(JSON.stringify({ error: 'DSH_SESSION_NOT_UNIQUE_OR_MISSING' }));
+                  return;
+                }
+                provider = fallbackRoute.provider;
+                model = fallbackRoute.model;
+              }
             } else if (input.mode !== 'fixed') {
               throw new Error('UNSUPPORTED_MODE');
             }
             if (!provider || !model) throw new Error('MISSING_MODEL');
             const signal = AbortSignal.any(signals);
-            const streamReq = {
-              provider,
-              model,
-              signal,
-              system: input.system,
-              messages: [{ role: 'user', content: [{ type: 'text', text: input.user }] }],
-              maxTokens: input.maxTokens,
-              tools: [],
-            };
+
+            let requestedEffort = '';
             if (input.mode === 'fixed' && typeof input.reasoningEffort === 'string' && input.reasoningEffort.trim()) {
               let allowEffort = true;
               if (typeof scoped.llm.resolveModelInfo === 'function') {
@@ -770,24 +965,71 @@ export function apply(ctx) {
                 }
               }
               if (allowEffort) {
-                streamReq.reasoningEffort = input.reasoningEffort.trim();
+                requestedEffort = input.reasoningEffort.trim();
               }
             }
-            let content = '';
-            let finished = false;
-            for await (const chunk of scoped.llm.stream(streamReq)) {
-              if (chunk.type === 'text-delta') content += chunk.text;
-              if (chunk.type === 'tool-call-delta') throw new Error('UNEXPECTED_TOOL_CALL');
-              if (chunk.type === 'finish') {
-                if (chunk.reason?.kind !== 'stop') throw new Error('NON_STOP_FINISH');
-                finished = true;
+
+            const runLlmOnce = async (effort) => {
+              const userMessage = Object.freeze({
+                id: randomUUID(),
+                role: 'user',
+                content: [{ type: 'text', text: String(input.user ?? '') }],
+                source: { kind: 'plugin:dsh-xshell-bridge' },
+              });
+              const streamReq = {
+                provider,
+                model,
+                sessionId: 'dsh-xshell-ai-review',
+                signal,
+                system: input.system,
+                messages: [userMessage],
+                maxTokens: input.maxTokens,
+                tools: [],
+                ...(effort ? { reasoningEffort: effort } : {}),
+              };
+              let text = '';
+              let finishReason = null;
+              for await (const chunk of scoped.llm.stream(streamReq)) {
+                if (chunk.type === 'text-delta' && typeof chunk.text === 'string') text += chunk.text;
+                if (chunk.type === 'tool-call-delta') throw new Error('UNEXPECTED_TOOL_CALL');
+                if (chunk.type === 'error') {
+                  const f = chunk.error ?? chunk.message;
+                  throw new Error(typeof f === 'string' ? f : (f?.message || 'LLM_STREAM_ERROR'));
+                }
+                if (chunk.type === 'finish') {
+                  finishReason = chunk.reason || null;
+                  if (chunk.reason?.kind === 'error') {
+                    const msg = chunk.reason?.failure?.message || chunk.reason?.failure?.code || 'LLM_FINISH_ERROR';
+                    throw new Error(String(msg));
+                  }
+                  if (chunk.reason?.kind && chunk.reason.kind !== 'stop') {
+                    throw new Error(`NON_STOP_FINISH:${chunk.reason.kind}`);
+                  }
+                }
+              }
+              if (!finishReason || signal.aborted) throw new Error('INCOMPLETE');
+              if (!text.trim()) throw new Error('EMPTY_LLM_RESPONSE');
+              return text;
+            };
+
+            let content;
+            try {
+              content = await runLlmOnce(requestedEffort);
+            } catch (firstErr) {
+              // If explicit reasoningEffort caused rejection/truncation, retry once with model default
+              if (requestedEffort && !signal.aborted) {
+                content = await runLlmOnce('');
+              } else {
+                throw firstErr;
               }
             }
-            if (!finished || signal.aborted) throw new Error('INCOMPLETE');
+
             res.writeHead(200, { 'content-type': 'application/json; charset=utf-8' });
             res.end(JSON.stringify({ provider, model, content }));
-          } catch {
-            res.writeHead(502).end();
+          } catch (err) {
+            const errMsg = err instanceof Error ? err.message : String(err || 'REVIEW_HOST_ERROR');
+            res.writeHead(502, { 'content-type': 'application/json; charset=utf-8' });
+            res.end(JSON.stringify({ error: errMsg }));
           }
         });
         server.listen(0, '127.0.0.1', () => {
@@ -903,6 +1145,7 @@ export function apply(ctx) {
           },
           sessions,
           reviewHost: { ...reviewHostState },
+          dingtalkRelay: { ...dingtalkRelayState },
           aiReview: readAiReviewRawConfig(runtimeDir),
           dingtalk: readDingTalkRawConfig(runtimeDir),
           catalog,
@@ -1226,7 +1469,7 @@ export function apply(ctx) {
             '/api/approval/test',
             {
               sessionLabel: '插件面板 | 钉钉审批测试',
-              reason: 'PREVIEW_DINGTALK_APPROVAL（不会执行任何远端命令）',
+              reason: '重启 Nginx 服务会导致短暂连接中断，需人工确认后执行（审批预览，不会执行任何远端命令）。',
               command: String(body.command || 'systemctl restart nginx'),
               timeoutSeconds: 90,
             },
@@ -1313,4 +1556,6 @@ export const __internals = {
   syncAgentHint,
   listVisibleModelCatalog,
   normalizeReasoningInfo,
+  attachDwClientRelay,
+  shouldRelayDingTalkCallback,
 };

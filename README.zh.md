@@ -19,12 +19,12 @@
 - **DSH 一体化插件 + 独立 MCP Server 双形态**：
   - 通过 `dsh-market` 或 DSH 插件页一键安装，开箱自动注册 5 个原生工具、内置可视化控制面板（概览与会话、AI 安全审查、钉钉审批、Xshell 挂载指引）与 AI 审查宿主，**零手动改配置**。
   - 同时保留标准 stdio MCP 服务（`src/mcp-server.cjs`）与统一命令行（`bin/dsh-xshell.cmd`），支持 Antigravity、Cursor 等外部客户端接入。
-- **三层 Fail-closed 安全防线**：
+- **三层 Fail-closed 安全防线与三种审查模式**：
   1. **词法级命令策略引擎**（`src/policy-engine.cjs`）：默认高危拦截模式自动放行只读诊断与低风险常规操作（可通过 `policy-overrides.json` 切换为严格只读模式）；删除、重启、停服、权限/网络/防火墙变更、K8s/Docker 变更等高危操作必须进入审查与审批。
-  2. **可选 AI 自动安全审查**（`src/ai-review.cjs`）：支持跟随发起调用的 DSH 当前会话模型（`session`）、指定 DSH 模型与思考强度（`fixed`）或本地 Ollama（`ollama`）；任何超时、异常、截断或无法解析输出一律 **fail-closed 转人工审批**。
+  2. **三种可热切换的审查模式**（`src/ai-review.cjs`）：可在插件面板随时切换 **AI 自动审查（`ai`）**（支持跟随当前 DSH 会话模型、指定 DSH 模型与思考强度或本地 Ollama，并在转人工时直接展示 AI 的简明中文风险判断说明）、**手动审查（`manual`）**（高危命令直接弹窗/发钉钉并展示可读中文风险说明）或 **完全权限（`full`）**（面向受信任测试环境的免审查直接执行，仍保留多标签防串台保护）；AI 审查任何超时、异常、截断或无法解析输出一律 **fail-closed 转人工审批**。
   3. **本机弹窗 + 钉钉双通道人工审批**：
      - **Windows 顶置审批弹窗**：仓库只分发可审计的 C# 明文源码（`native/ApprovalDialog.cs`），首次使用时调用 Windows 原生 `.NET Framework 4` `csc.exe` 在本机按需编译并按 SHA-256 缓存到 `%LOCALAPPDATA%\dsh-xshell-bridge\bin\`（零黑盒 `.exe` 二进制）。默认焦点在「拒绝 (Esc)」，450ms 防误触锁定，超时自动拒绝。
-     - **钉钉 Stream 远程审批**：无需公网 IP，支持「互动卡片按钮（命令区 3 行上下滑动）」与「纯文本验证码回复（免建卡片模板）」双模式；电脑端与钉钉端并行竞速，先操作生效，另一端自动关闭/更新状态。
+     - **钉钉 Stream 远程审批**：无需公网 IP，支持「互动卡片按钮（命令区 3 行动态滑动、无顶部空白 + AI 简要判断 4 行展示）」与「纯文本验证码回复（免建卡片模板）」双模式，并内置 DSH-IM `DWClient` 回调协同转发与 WebSocket 活性看门狗，与 DSH 钉钉机器人共用 AppKey 时也能**首次点击立即生效**；电脑端与钉钉端并行竞速，先操作生效，另一端自动关闭/更新状态。
 - **多会话 Fail-closed 防串台**：严格绑定单标签会话身份快照，断连、切页、关页立即熔断停止且绝不重放命令；同时挂载 ≥2 个会话时未显式指定 `sessionId` 直接返回 `AMBIGUOUS_SESSION` 拦截。
 - **嵌入式终端查看与手动接管**：可在 DSH Terminal Panel 中运行 `dsh-xshell attach` 实时观看带色 ANSI 输出并随时手动接管输入（按 `Ctrl+]` 仅退出查看视图，不关闭 Xshell）。
 

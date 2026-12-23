@@ -5607,7 +5607,7 @@
                       "maxLine": {
                         "type": "dynamicNumber",
                         "valueType": "fixed",
-                        "value": 3,
+                        "value": 4,
                         "variable": "",
                         "variableType": "global"
                       },
@@ -5851,12 +5851,12 @@
               },
               "scrollAreaHeight": {
                 "type": "dynamicWidth",
-                "valueType": "adaptive",
-                "value": 66,
+                "valueType": "variable",
+                "value": 28,
                 "variableType": "global",
-                "variable": "",
+                "variable": "commandHeight",
                 "full": false,
-                "adaptive": true
+                "adaptive": false
               },
               "containerWidth": {
                 "type": "dynamicWidth",
@@ -5870,7 +5870,7 @@
               "containerHeight": {
                 "type": "dynamicWidth",
                 "valueType": "adaptive",
-                "value": 100,
+                "value": 0,
                 "variableType": "global",
                 "variable": "",
                 "full": false,
@@ -5880,7 +5880,7 @@
               "maxHeight": {
                 "type": "dynamicNumber",
                 "valueType": "fixed",
-                "value": 66,
+                "value": 72,
                 "variable": "",
                 "variableType": "global"
               },
@@ -5944,7 +5944,7 @@
                 "content": "",
                 "i18n": false
               },
-              "margin": -2,
+              "margin": 0,
               "innerOffset": 0
             },
             "title": "滚动容器",
@@ -6054,7 +6054,7 @@
                   "styleToken": "common_body_text_style",
                   "innerOffset": 0,
                   "enableIcon": false,
-                  "margin": -2
+                  "margin": 0
                 },
                 "title": "基础文本",
                 "hidden": false,
@@ -9231,7 +9231,7 @@
     "cardData": {
       "title": "DSH 安全审批 - 堡垒机高危操作确认",
       "sessionLabel": "prod-web-01 | 198.51.100.10:22",
-      "reason": "SYSTEMCTL_WRITE_OR_UNKNOWN:restart",
+      "reason": "在目标主机写入并执行临时 Python 脚本，可能触发未知操作，需人工确认。",
       "command": "cat <<'EOF' > /tmp/check_es.py\nimport json, urllib.request\nurl = \"https://logs.example.internal:9200/_search\"\nprint(url)\nEOF\npython3 /tmp/check_es.py",
       "status": "待审批（90秒内有效）",
       "approvalId": "dsh-appr-preview01",

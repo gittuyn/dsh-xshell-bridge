@@ -17,12 +17,26 @@
 
 ---
 
-## 第 2 步：在钉钉卡片平台建一张审批卡片模板（约 2 分钟）
+## 第 2 步：在钉钉卡片平台建一张或更新审批卡片模板（约 2 分钟）
 
-> 仓库已在 [`templates/dingtalk-card-template-scroll3.json`](./templates/dingtalk-card-template-scroll3.json) 提供现成的精简滑动卡片模板（关键标签加粗 + 命令区 3 行 `ScrollerLayout` 上下滑动，短命令自适应零留白）。可在钉钉卡片平台导入该 JSON 并发布，将生成的 `cardTemplateId`（形如 `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.schema`）填入插件面板或 `%LOCALAPPDATA%\dsh-xshell-bridge\dingtalk-approval.json`。
-> 注意：若使用新版 AI 卡片编辑器，编辑器 URL 可能需要带 `&newPublishProcess=true` 才能正常发布。
+> 仓库已在 [`templates/dingtalk-card-template-scroll3.json`](./templates/dingtalk-card-template-scroll3.json) 提供现成的精简滑动卡片模板（关键标签加粗 + 命令区 3 行动态滑动，无顶部空白，支持 4 行 AI 简要判断说明）。可在钉钉卡片平台导入该 JSON 并发布，将生成的 `cardTemplateId`（形如 `xxxxxxxx-xxxx-xxxx-xxxx-xxxxxxxxxxxx.schema`）填入插件面板或 `%LOCALAPPDATA%\dsh-xshell-bridge\dingtalk-approval.json`。
+>
+> - **模板列表入口**：`https://open-dev.dingtalk.com/fe/card`（或 `https://card.dingtalk.com/card-builder`）
+> - **直达已有模板编辑器**：`https://card.dingtalk.com/editor?scene=open_platform&templateId=<你的cardTemplateId>`
+> - 注意：`https://card.dingtalk.com` 根域名无法直接进入编辑页；更新已有模板布局时，打开直达编辑器按下方参数保存并发布即可（模板 ID 不变）。
 
-打开 [钉钉卡片平台](https://card.dingtalk.com) → **新建模板**（场景选「消息卡片 / 互动卡片」）：
+### 0. 更新已有模板（修复滚动框顶部空白 + AI 简要说明 4 行展示）
+
+1. 在已登录钉钉的浏览器打开上方直达编辑器链接（或在插件「钉钉审批」页点击「打开当前模板编辑器」）；
+2. 选中左侧大纲树的 **滚动容器（`node_appr_command_scroller`）**：
+   - **滚动区域高度**：改为「绑定变量」→ `commandHeight`
+   - **容器高度**：保持「自适应」，并将默认数值清为 `0`（避免 100px 顶部空白）
+   - **最大高度**：`72`；上下左右外边距全部设为 `0`
+3. 选中滚动容器内部的 **基础文本（`node_appr_command`）**：确认最大行数 `200`，上下左右外边距为 `0`；
+4. 选中触发原因 **基础文本（`node_appr_reason_val`）**：最大行数调为 `4`（完整显示 AI 简要中文判断说明）；
+5. 点击右上角 **保存 → 发布**，然后在插件中点击「发送测试钉钉审批」验收。
+
+打开 [钉钉卡片模板列表](https://open-dev.dingtalk.com/fe/card) → **新建模板**（场景选「消息卡片 / 互动卡片」）：
 
 ### 1. 添加以下变量（`showButtons` 必须为布尔类型，其余为字符串；`flowStatus` 为 AICardContainer 流式状态变量）
 

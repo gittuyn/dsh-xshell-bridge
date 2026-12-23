@@ -560,14 +560,18 @@ test('AI review host isolates session routes, supports fixed model, and fails cl
   // Outside an active tool call -> escalate
   assert.equal((await reviewer.review(op)).decision, 'escalate');
 
-  // Inside an active native tool call -> single-use match
-  await run('session-model-1', async () => {
-    assert.equal((await reviewer.review({ ...op, target: 'other' })).decision, 'escalate');
-    const r = await reviewer.review(op);
-    assert.equal(r.model, 'session-model-1');
-    assert.equal(r.decision, 'allow');
-    assert.equal((await reviewer.review(op)).decision, 'escalate');
-  });
+  // Inside an active native tool call with explicit sessionId -> isolates target and matches once
+  await run(
+    'session-model-1',
+    async () => {
+      assert.equal((await reviewer.review({ ...op, target: 'other' })).decision, 'escalate');
+      const r = await reviewer.review({ ...op, target: 'sess-a' });
+      assert.equal(r.model, 'session-model-1');
+      assert.equal(r.decision, 'allow');
+      assert.equal((await reviewer.review({ ...op, target: 'sess-a' })).decision, 'escalate');
+    },
+    { command: op.command, sessionId: 'sess-a' }
+  );
 
   // Concurrent identical calls -> conflict -> escalate
   await run('m2', () => run('m3', async () => assert.equal((await reviewer.review(op)).decision, 'escalate')));
@@ -695,6 +699,153 @@ test('plugin bridge action supports detach-session and detach-all against live b
   } finally {
     for (const d of disposers) d();
     await bridge.stop();
+    if (prevEnv === undefined) delete process.env.DSH_XSHELL_RUNTIME_DIR;
+    else process.env.DSH_XSHELL_RUNTIME_DIR = prevEnv;
+    fs.rmSync(tmpDir, { recursive: true, force: true });
+  }
+});
+
+test('attachDwClientRelay non-destructively relays dsh-appr callbacks and cleans up on dispose', () => {
+  const hostCalls = [];
+  const relayed = [];
+  class MockDWClient {
+    onCallback(msg) {
+      hostCalls.push(msg);
+      return 'host-ok';
+    }
+  }
+
+  const detach = __internals.attachDwClientRelay(MockDWClient, (msg) => {
+    relayed.push(msg);
+  });
+
+  const client = new MockDWClient();
+  const apprMsg = {
+    headers: { topic: dingtalkMod.CARD_CALLBACK_TOPIC },
+    data: JSON.stringify({
+      outTrackId: 'dsh-appr-abc123',
+      userId: 'u1',
+      content: JSON.stringify({ cardPrivateData: { params: { action: 'approve', approvalId: 'dsh-appr-abc123' } } }),
+    }),
+  };
+  const ret = client.onCallback(apprMsg);
+  assert.equal(ret, 'host-ok');
+  assert.equal(hostCalls.length, 1);
+  assert.equal(relayed.length, 1);
+  assert.equal(__internals.shouldRelayDingTalkCallback(dingtalkMod.CARD_CALLBACK_TOPIC, JSON.parse(apprMsg.data)), true);
+  assert.equal(
+    __internals.shouldRelayDingTalkCallback(dingtalkMod.CARD_CALLBACK_TOPIC, { outTrackId: 'other-card-1' }),
+    false
+  );
+
+  detach();
+  client.onCallback(apprMsg);
+  assert.equal(hostCalls.length, 2);
+  assert.equal(relayed.length, 1, 'Detached relay listener must not fire again');
+});
+
+test('plugin review-host sends valid DSH UserMessage, retries rejected reasoningEffort, and falls back to DSH default model in session mode', async () => {
+  const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'dsh-xshell-revhost-test-'));
+  const prevEnv = process.env.DSH_XSHELL_RUNTIME_DIR;
+  process.env.DSH_XSHELL_RUNTIME_DIR = tmpDir;
+
+  const { createAiReviewer, getAiReviewConfigPath, humanizePolicyReason } = aiReviewMod;
+  assert.ok(humanizePolicyReason('KUBECTL_NOT_READONLY:exec').includes('kubectl exec'));
+
+  const streamCalls = [];
+  const disposers = [];
+
+  const mockCtx = {
+    on() {},
+    get(name) {
+      if (name === 'agentDefaultModel') {
+        return {
+          currentSelection: () => ({ provider: 'example-provider', model: 'example-model-flash' }),
+        };
+      }
+      return undefined;
+    },
+    inject(deps, cb) {
+      if (deps.includes('llm')) {
+        cb({
+          llm: {
+            async *stream(req) {
+              streamCalls.push(req);
+              assert.ok(req.sessionId, 'sessionId must be provided');
+              assert.deepEqual(req.tools, [], 'tools: [] must be passed to prevent tool calls during review');
+              assert.ok(Array.isArray(req.messages) && req.messages.length === 1);
+              assert.ok(typeof req.messages[0].id === 'string' && req.messages[0].id.length > 0);
+              assert.equal(req.messages[0].role, 'user');
+              assert.ok(req.messages[0].source && req.messages[0].source.kind);
+
+              if (req.reasoningEffort === 'max') {
+                yield { type: 'finish', reason: { kind: 'error', failure: { code: 'INVALID_REQUEST', message: 'unsupported effort' } } };
+                return;
+              }
+              yield { type: 'text-delta', text: '```json\n{"decision":"escalate","reason":"进入容器执行数据库查询需人工确认"}\n```' };
+              yield { type: 'finish', reason: { kind: 'stop' } };
+            },
+          },
+          effect(fn) {
+            const d = fn();
+            if (typeof d === 'function') disposers.push(d);
+          },
+        });
+      }
+    },
+  };
+
+  try {
+    apply(mockCtx);
+    await new Promise((r) => setTimeout(r, 60));
+
+    // 1. Fixed mode with rejected reasoningEffort='max' -> retries without effort and parses fenced JSON
+    fs.writeFileSync(
+      getAiReviewConfigPath(tmpDir),
+      JSON.stringify({
+        reviewMode: 'ai',
+        enabled: true,
+        mode: 'fixed',
+        provider: 'example-provider',
+        model: 'example-model-flash',
+        reasoningEffort: 'max',
+      }),
+      'utf8'
+    );
+    const reviewer = createAiReviewer({ runtimeDir: tmpDir });
+    const rFixed = await reviewer.review({
+      sessionLabel: 'prod-k8s',
+      reason: 'KUBECTL_NOT_READONLY:exec',
+      command: 'kubectl -n app exec db-0 -- mysql -e "SELECT 1"',
+      kind: 'exec',
+      target: 'active',
+    });
+    assert.equal(rFixed.status, 'OK');
+    assert.equal(rFixed.decision, 'escalate');
+    assert.equal(rFixed.reason, '进入容器执行数据库查询需人工确认');
+    assert.equal(streamCalls.length, 2, 'Should retry once without reasoningEffort');
+    assert.equal(streamCalls[0].reasoningEffort, 'max');
+    assert.equal(streamCalls[1].reasoningEffort, undefined);
+
+    // 2. Session mode called from external MCP (no active tools/execute) -> falls back to DSH agentDefaultModel
+    fs.writeFileSync(
+      getAiReviewConfigPath(tmpDir),
+      JSON.stringify({ reviewMode: 'ai', enabled: true, mode: 'session' }),
+      'utf8'
+    );
+    const rSession = await reviewer.review({
+      sessionLabel: 'prod-k8s',
+      reason: 'KUBECTL_NOT_READONLY:exec',
+      command: 'kubectl -n app exec db-0 -- mysql -e "SELECT 1"',
+      kind: 'exec',
+      target: 'active',
+    });
+    assert.equal(rSession.status, 'OK');
+    assert.equal(rSession.provider, 'example-provider');
+    assert.equal(rSession.model, 'example-model-flash');
+    assert.equal(rSession.reason, '进入容器执行数据库查询需人工确认');
+  } finally {
+    for (const d of disposers) d();
     if (prevEnv === undefined) delete process.env.DSH_XSHELL_RUNTIME_DIR;
     else process.env.DSH_XSHELL_RUNTIME_DIR = prevEnv;
     fs.rmSync(tmpDir, { recursive: true, force: true });
